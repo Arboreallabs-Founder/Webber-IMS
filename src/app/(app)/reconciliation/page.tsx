@@ -11,6 +11,7 @@ import { Badge } from "@/components/ui/badge";
 import { Table, TableHeader, TableBody, TableRow, TableHead, TableCell } from "@/components/ui/table";
 import { formatNumber, formatDate, projectLabel } from "@/lib/utils";
 import { UntaggedGrnTagger } from "./untagged-grn-tagger";
+import { MpnApprovalActions } from "../grn/[id]/mpn-approval-actions";
 import { readAll } from "@/lib/server/read-all";
 
 export default async function ReconciliationPage() {
@@ -33,6 +34,8 @@ export default async function ReconciliationPage() {
     customers,
     minStock,
     vendorsAll,
+    { data: mpnPending },
+    { data: canApproveMpn },
   ] = await Promise.all([
     supabase.from("v_bom_variance").select("*").or("uncovered_qty.gt.0,receive_gap.gt.0"),
     supabase.from("v_untagged_receipts").select("*").order("received_at", { ascending: false }),
@@ -44,7 +47,39 @@ export default async function ReconciliationPage() {
     getCustomers(),
     readAll((f, t) => supabase.from("v_min_stock_shortfall").select("*").order("component_no").order("component_id").range(f, t)),
     getVendors(),
+    // GRN lines waiting for MPN approval (A1, 0119) — not inwarded until decided.
+    supabase.from("grn_lines").select("id, grn_id, component_id, qty_received, mpn_id, po_line_id, created_at, grns(grn_no)")
+      .eq("mpn_check", "pending").order("created_at"),
+    profile ? supabase.rpc("can_approve_mpn", { p_user: profile.id }) : Promise.resolve({ data: false }),
   ]);
+
+  // ---- MPN approval: what arrived vs what the PO line ordered ----
+  const pendingPoLineIds = [...new Set((mpnPending ?? []).map((r) => r.po_line_id).filter(Boolean))] as string[];
+  const { data: pendingPoLines } = pendingPoLineIds.length
+    ? await supabase.from("po_lines").select("id, mpn_id").in("id", pendingPoLineIds)
+    : { data: [] };
+  const expectedByPoLine = new Map((pendingPoLines ?? []).map((p) => [p.id, p.mpn_id]));
+  const pendingMpnIds = [...new Set([...(mpnPending ?? []).map((r) => r.mpn_id), ...expectedByPoLine.values()].filter(Boolean))] as string[];
+  const { data: pendingMpnRows } = pendingMpnIds.length
+    ? await supabase.from("component_mpns").select("id, mpn, status").in("id", pendingMpnIds)
+    : { data: [] };
+  const mpnById = new Map((pendingMpnRows ?? []).map((m) => [m.id, m]));
+  const mpnRows = (mpnPending ?? []).map((r) => {
+    const grn = r.grns as unknown as { grn_no: string } | { grn_no: string }[] | null;
+    const expected = r.po_line_id ? expectedByPoLine.get(r.po_line_id) ?? null : null;
+    const received = r.mpn_id ? mpnById.get(r.mpn_id) ?? null : null;
+    return {
+      id: r.id,
+      grn_id: r.grn_id,
+      grn_no: (Array.isArray(grn) ? grn[0]?.grn_no : grn?.grn_no) ?? "—",
+      qty: Number(r.qty_received ?? 0),
+      expected: expected ? mpnById.get(expected)?.mpn ?? "—" : null,
+      received: received?.mpn ?? null,
+      isNew: received?.status === "pending",
+      created_at: r.created_at,
+      component_id: r.component_id,
+    };
+  });
 
   // ---- Minimum stock: components below their Master Data minimum ----
   const rawSupplier = new Map((components ?? []).map((c) => [c.id, c.raw_supplier_id]));
@@ -78,13 +113,14 @@ export default async function ReconciliationPage() {
     { label: "Missing PO", n: missingPo?.length ?? 0, href: "#missing-po" },
     { label: "Stale stock", n: stale?.length ?? 0, href: "#stale" },
     { label: "PO overdue", n: overdue?.length ?? 0, href: "#overdue" },
+    { label: "MPN approval", n: mpnRows.length, href: "#mpn-approval" },
   ];
 
   return (
     <div>
       <PageHeader title="Action Center" description="Live discrepancy checks off the ledger — visible without asking anyone to update Excel." />
 
-      <section className="mb-6 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
+      <section className="mb-6 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-7">
         {cards.map((c) => (
           <a key={c.label} href={c.href}>
             <Card className="transition-shadow hover:shadow-md">
@@ -217,6 +253,48 @@ export default async function ReconciliationPage() {
                         <TableCell className="font-medium">{r.component_name ?? r.component_no}</TableCell>
                         <TableCell className="text-muted-foreground">{formatDate(r.expected_date)}</TableCell>
                         <TableCell><Badge variant="destructive">{r.days_overdue}</Badge></TableCell>
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
+              </Check>
+            ),
+          },
+          {
+            id: "mpn-approval",
+            label: tabLabel("MPN approval", mpnRows.length),
+            content: (
+              <Check title="MPN approval (received MPN differs from the PO, or is new)" empty={mpnRows.length === 0}>
+                {!canApproveMpn && (
+                  <p className="mb-3 text-xs text-muted-foreground">Approved by the MPN approvers in Masters → Approval Rights (Admin if none are set).</p>
+                )}
+                <Table>
+                  <TableHeader><TableRow>
+                    <TableHead>GRN</TableHead><TableHead>Component</TableHead><TableHead>Qty</TableHead>
+                    <TableHead>PO ordered</TableHead><TableHead>Received</TableHead><TableHead>Since</TableHead>
+                    {canApproveMpn && <TableHead />}
+                  </TableRow></TableHeader>
+                  <TableBody>
+                    {mpnRows.map((r) => (
+                      <TableRow key={r.id}>
+                        <TableCell><Link href={`/grn/${r.grn_id}`} className="text-primary hover:underline">{r.grn_no}</Link></TableCell>
+                        <TableCell className="font-medium">{r.component_id ? compLabel.get(r.component_id) ?? "—" : "—"}</TableCell>
+                        <TableCell>{formatNumber(r.qty)}</TableCell>
+                        <TableCell className="text-muted-foreground">{r.expected ?? "—"}</TableCell>
+                        <TableCell>
+                          {r.received ?? <span className="italic text-muted-foreground">no MPN</span>}
+                          {r.isNew && <Badge variant="warning" className="ml-1.5">new</Badge>}
+                        </TableCell>
+                        <TableCell className="text-muted-foreground">{formatDate(r.created_at)}</TableCell>
+                        {canApproveMpn && (
+                          <TableCell>
+                            <MpnApprovalActions
+                              grnId={r.grn_id}
+                              lineId={r.id}
+                              summary={`${r.component_id ? compLabel.get(r.component_id) ?? "" : ""} × ${formatNumber(r.qty)} on ${r.grn_no}`}
+                            />
+                          </TableCell>
+                        )}
                       </TableRow>
                     ))}
                   </TableBody>

@@ -43,13 +43,15 @@ export async function upsert(fd: FormData): Promise<ActionResult> {
   }
 
   // MPNs: the same WPC can be sourced from more than one manufacturer, so a
-  // component carries a list, submitted one per line. Replace the full set on
-  // every save — simplest correct approach for a short, order-independent list.
+  // component carries a list, submitted one per line. Only what changed is
+  // written: an MPN already received, ordered or held in stock is referenced
+  // elsewhere and can't be deleted and re-created, and a pending one (typed at
+  // GRN, awaiting approval) must stay pending.
   if (componentId) {
-    const mpns = String(fd.get("mpns") ?? "")
+    const mpns = [...new Set(String(fd.get("mpns") ?? "")
       .split("\n")
       .map((s) => s.trim())
-      .filter(Boolean);
+      .filter(Boolean))];
 
     if (mpns.length > 0) {
       const { data: conflicts } = await supabase
@@ -64,12 +66,25 @@ export async function upsert(fd: FormData): Promise<ActionResult> {
       }
     }
 
-    await supabase.from("component_mpns").delete().eq("component_id", componentId);
-    if (mpns.length > 0) {
+    const { data: current } = await supabase.from("component_mpns").select("id, mpn").eq("component_id", componentId);
+    const removed = (current ?? []).filter((m) => !mpns.includes(m.mpn));
+    const added = mpns.filter((mpn) => !(current ?? []).some((m) => m.mpn === mpn));
+
+    if (removed.length > 0) {
+      const { error } = await supabase.from("component_mpns").delete().in("id", removed.map((m) => m.id));
+      if (error) {
+        return {
+          error: error.code === "23503"
+            ? `Can't remove ${removed.map((m) => `"${m.mpn}"`).join(", ")} — already used on a PO, GRN or in stock.`
+            : error.message,
+        };
+      }
+    }
+    if (added.length > 0) {
       const profile = await getProfile();
       const { error } = await supabase
         .from("component_mpns")
-        .insert(mpns.map((mpn) => ({ component_id: componentId, mpn, created_by: profile?.id })));
+        .insert(added.map((mpn) => ({ component_id: componentId, mpn, created_by: profile?.id })));
       if (error) return { error: error.message.includes("component_mpns_mpn_key") ? "One of these MPNs is already used by another component." : error.message };
     }
   }

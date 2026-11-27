@@ -128,7 +128,7 @@ export async function addGrnLine(fd: FormData): Promise<ActionResult> {
   if (newMpnText) {
     const { data: newMpn, error: mpnErr } = await supabase
       .from("component_mpns")
-      .insert({ component_id, mpn: newMpnText, created_by: p.id })
+      .insert({ component_id, mpn: newMpnText, status: "pending", created_by: p.id })
       .select("id").single();
     if (mpnErr) {
       return { error: mpnErr.message.includes("component_mpns_mpn_key") ? "This MPN already exists on another component." : mpnErr.message };
@@ -173,7 +173,7 @@ export async function addGrnLine(fd: FormData): Promise<ActionResult> {
   // records the receipt movement, and rolls up PO qty. Until then the line
   // sits recorded but uncounted; piece dimensions travel on the row itself
   // (not patched onto a lot afterward) so they survive whichever happens.
-  const { error } = await supabase.from("grn_lines").insert({
+  const { data: line, error } = await supabase.from("grn_lines").insert({
     grn_id,
     component_id,
     qty_received: qty,
@@ -188,9 +188,30 @@ export async function addGrnLine(fd: FormData): Promise<ActionResult> {
     piece_width: pieceWidth,
     piece_weight: pieceWeight,
     created_by: p.id,
-  }).select("id").single();
+  }).select("id, mpn_check").single();
   if (error) return { error: error.message };
 
   revalidatePath(`/grn/${grn_id}`);
+  // A different MPN than the PO line names, or a new one, waits for approval
+  // before it becomes stock (migration 0119).
+  return { ok: true, status: line?.mpn_check === "pending" ? "mpn_pending" : undefined };
+}
+
+/** Approve or reject the MPN on a GRN line waiting for it (0119). Rejecting needs a reason and removes the line — nothing was inwarded. */
+export async function decideGrnMpn(fd: FormData): Promise<ActionResult> {
+  const p = await getProfile();
+  if (!p) return { error: "Not authorized." };
+  const line_id = String(fd.get("line_id") ?? "");
+  const grn_id = String(fd.get("grn_id") ?? "");
+  const approve = String(fd.get("decision") ?? "") === "approve";
+  const reason = String(fd.get("reason") ?? "").trim();
+  if (!line_id) return { error: "Missing line." };
+  const supabase = await createClient();
+  const { data, error } = await supabase.rpc("decide_grn_mpn", { p_line_id: line_id, p_approve: approve, p_reason: reason });
+  if (error) return { error: error.message };
+  const res = data as { ok?: boolean; error?: string } | null;
+  if (res?.error) return { error: res.error };
+  if (grn_id) revalidatePath(`/grn/${grn_id}`);
+  revalidatePath("/reconciliation");
   return { ok: true };
 }

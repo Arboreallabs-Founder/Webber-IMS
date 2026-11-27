@@ -40,7 +40,7 @@ export default async function GrnDetailPage({ params }: { params: Promise<{ id: 
       // All open PO lines system-wide for component lookup
       supabase
         .from("po_lines")
-        .select("id, po_id, component_id, project_id, qty_ordered, qty_received, purchase_orders(po_no)")
+        .select("id, po_id, component_id, project_id, qty_ordered, qty_received, mpn_id, purchase_orders(po_no)")
         .in("line_status", ["pending", "partial"]),
       // components tagged to this GRN's vendor (narrows the manual-entry picker)
       grn.vendor_id
@@ -55,10 +55,16 @@ export default async function GrnDetailPage({ params }: { params: Promise<{ id: 
 
   // MPNs per component (one WPC can carry several, one per manufacturer) —
   // the receiving form offers whichever ones this component already has.
-  const { data: mpnRows } = await supabase.from("component_mpns").select("id, component_id, mpn").order("created_at");
+  // A new MPN typed at a GRN stays pending until approved (0119) — still
+  // offered, marked, since picking it again just waits for the same approval.
+  const [mpnRows, { data: canApproveMpn }] = await Promise.all([
+    readAll((f, t) => supabase.from("component_mpns").select("id, component_id, mpn, status").order("created_at").order("id").range(f, t)),
+    profile ? supabase.rpc("can_approve_mpn", { p_user: profile.id }) : Promise.resolve({ data: false }),
+  ]);
+  const mpnLabel = new Map(mpnRows.map((m) => [m.id, m.mpn]));
   const mpnsByComponent: Record<string, { id: string; mpn: string }[]> = {};
-  for (const m of mpnRows ?? []) {
-    (mpnsByComponent[m.component_id] ??= []).push({ id: m.id, mpn: m.mpn });
+  for (const m of mpnRows) {
+    (mpnsByComponent[m.component_id] ??= []).push({ id: m.id, mpn: m.status === "pending" ? `${m.mpn} (pending approval)` : m.mpn });
   }
 
   const compLabel = new Map((components ?? []).map((c) => [c.id, `${c.component_no} — ${c.name}`]));
@@ -161,9 +167,11 @@ export default async function GrnDetailPage({ params }: { params: Promise<{ id: 
 
   // Build a per-component map of ALL open PO lines (for the lookup hint in manual entry)
   const projNo = new Map((projects ?? []).map((p) => [p.id, p.project_no]));
-  type OpenPoEntry = { po_line_id: string; po_no: string; tag: string; project_id: string | null; remaining: number };
+  type OpenPoEntry = { po_line_id: string; po_no: string; tag: string; project_id: string | null; remaining: number; mpn_id: string | null; mpn_label: string | null };
   const openPoByComponent: Record<string, OpenPoEntry[]> = {};
+  const poLineMpn = new Map<string, string | null>();
   for (const pl of allOpenPoLines ?? []) {
+    poLineMpn.set(pl.id, pl.mpn_id);
     if (!pl.component_id) continue;
     const po = pl.purchase_orders as unknown as { po_no: string } | null;
     const remaining = Number(pl.qty_ordered ?? 0) - Number(pl.qty_received ?? 0);
@@ -174,11 +182,13 @@ export default async function GrnDetailPage({ params }: { params: Promise<{ id: 
       tag: pl.project_id ? `Project: ${projNo.get(pl.project_id) ?? pl.project_id}` : "Stock",
       project_id: pl.project_id ?? null,
       remaining,
+      mpn_id: pl.mpn_id,
+      mpn_label: pl.mpn_id ? mpnLabel.get(pl.mpn_id) ?? null : null,
     };
     (openPoByComponent[pl.component_id] ??= []).push(entry);
   }
 
-  const postedLines = (grnLines ?? []).map((l) => {
+  const postedLinesRaw = (grnLines ?? []).map((l) => {
     const lot = lotByLine.get(l.id);
     return {
       id: l.id,
@@ -191,7 +201,25 @@ export default async function GrnDetailPage({ params }: { params: Promise<{ id: 
       lot_code: lot?.lot_code ?? null,
       lot_id: lot?.id ?? null,
       blocked_project: lot?.status === "issued" && lot.project_id ? projNo.get(lot.project_id) ?? null : null,
+      mpn_label: l.mpn_id ? mpnLabel.get(l.mpn_id) ?? null : null,
+      mpn_pending: l.mpn_check === "pending",
+      // What the PO line ordered — the line's PO may be closed by now, so it's
+      // looked up separately below when it isn't among the open lines.
+      expected_mpn_id: l.po_line_id ? poLineMpn.get(l.po_line_id) ?? null : null,
+      po_line_id: l.po_line_id,
     };
+  });
+  // Pending lines whose PO line isn't open any more: fetch what it ordered.
+  const missingPoLines = postedLinesRaw
+    .filter((l) => l.mpn_pending && l.po_line_id && !poLineMpn.has(l.po_line_id))
+    .map((l) => l.po_line_id as string);
+  if (missingPoLines.length) {
+    const { data: extra } = await supabase.from("po_lines").select("id, mpn_id").in("id", missingPoLines);
+    for (const pl of extra ?? []) poLineMpn.set(pl.id, pl.mpn_id);
+  }
+  const postedLines = postedLinesRaw.map(({ expected_mpn_id, po_line_id, ...l }) => {
+    const expected = expected_mpn_id ?? (po_line_id ? poLineMpn.get(po_line_id) ?? null : null);
+    return { ...l, expected_mpn_label: expected ? mpnLabel.get(expected) ?? null : null };
   });
   const lotIds = lots.map((l) => l.id);
 
@@ -257,6 +285,7 @@ export default async function GrnDetailPage({ params }: { params: Promise<{ id: 
         vendorOptions={vendorOptions}
         templateOptions={templateOptions}
         mpnsByComponent={mpnsByComponent}
+        canApproveMpn={!!canApproveMpn}
         canSeeFinancials={canSeeFinancials(role)}
       />
     </div>

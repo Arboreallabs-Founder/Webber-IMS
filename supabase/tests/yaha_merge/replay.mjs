@@ -190,6 +190,57 @@ const fns = await q(`select p.proname, pg_get_functiondef(p.oid) d from pg_proc 
 for (const f of fns) checks.push([`${f.proname} allows inventory_admin`, /inventory_admin/.test(f.d)]);
 checks.push(["exactly one submit_irn", fns.filter((f) => f.proname === "submit_irn").length === 1]);
 
+// ---- A1 (0119): MPN on PO lines, and MPN approval at receiving ----
+const tryQ = async (s, p) => { try { await q(s, p); return null; } catch (e) { return e.message; } };
+const [{ id: comp2 }] = await q(`insert into public.components(component_no, name) values ('119XX', 'OTHER') returning id`);
+const [{ id: mpnOther }] = await q(`insert into public.component_mpns(component_id, mpn) values ($1, 'MPN-OTHER') returning id`, [comp2]);
+const [{ id: po2 }] = await q(`insert into public.purchase_orders(po_no, created_by) values (public.peek_next_po_no(), $1) returning id`, [admin]);
+const [{ id: pl2 }] = await q(`insert into public.po_lines(po_id, component_id, qty_ordered, rate, mpn_id) values ($1, $2, 100, 20, $3) returning id`, [po2, comp, mpnA]);
+checks.push(["PO line rejects an MPN of another component",
+  /does not belong/.test((await tryQ(`insert into public.po_lines(po_id, component_id, qty_ordered, mpn_id) values ($1, $2, 1, $3)`, [po2, comp, mpnOther])) ?? "")]);
+
+const lotsOf = async (line) => (await q(`select id from public.inventory_lots where grn_line_id = $1`, [line])).length;
+const [match] = await q(`insert into public.grn_lines(grn_id, component_id, qty_received, po_line_id, mpn_id, created_by) values ($1, $2, 10, $3, $4, $5) returning id, mpn_check`, [grn, comp, pl2, mpnA, admin]);
+checks.push([`matching MPN goes straight to stock (check ${match.mpn_check})`, match.mpn_check === null && (await lotsOf(match.id)) === 1]);
+
+const [mis] = await q(`insert into public.grn_lines(grn_id, component_id, qty_received, po_line_id, mpn_id, created_by) values ($1, $2, 7, $3, $4, $5) returning id, mpn_check`, [grn, comp, pl2, mpnB, admin]);
+checks.push([`different MPN than the PO waits for approval, no stock yet (check ${mis.mpn_check})`, mis.mpn_check === "pending" && (await lotsOf(mis.id)) === 0]);
+const [{ n: notes }] = await q(`select count(*) n from public.notifications where type = 'mpn_approval' and recipient_id = $1`, [admin]);
+checks.push([`approver is notified (${notes})`, Number(notes) >= 1]);
+checks.push(["mpn_check can't be set by hand",
+  /only by approving/.test((await tryQ(`update public.grn_lines set mpn_check = 'approved' where id = $1`, [mis.id])) ?? "")]);
+const [{ r: pr }] = await q(`select po_lines.qty_received r from public.po_lines where id = $1`, [pl2]);
+checks.push([`PO counts only the inwarded 10 as received (got ${pr})`, Number(pr) === 10]);
+
+const [{ id: grn3 }] = await q(`insert into public.grns(grn_no, created_by) values ('GRN/TEST/3', $1) returning id`, [admin]);
+await q(`insert into public.grn_lines(grn_id, component_id, qty_received, po_line_id, mpn_id, created_by) values ($1, $2, 3, $3, $4, $5)`, [grn3, comp, pl2, mpnB, admin]);
+const [{ r: blockedSign }] = await q(`select public.sign_grn($1, $2, $3) as r`, [grn3, sig, admin]);
+checks.push([`GRN can't be signed while an MPN waits (${JSON.stringify(blockedSign)})`, /Approve the MPN/.test(blockedSign?.error ?? "")]);
+
+const [{ r: appr }] = await q(`select public.decide_grn_mpn($1, true) as r`, [mis.id]);
+const [misAfter] = await q(`select mpn_check, processed_at from public.grn_lines where id = $1`, [mis.id]);
+const misLot = await q(`select cm.mpn, m.qty from public.inventory_lots l join public.inventory_lot_mpns m on m.lot_id = l.id join public.component_mpns cm on cm.id = m.mpn_id where l.grn_line_id = $1`, [mis.id]);
+checks.push([`approving inwards it with its MPN (${JSON.stringify(appr)}, ${JSON.stringify(misLot)})`,
+  appr?.ok === true && misAfter.mpn_check === "approved" && misAfter.processed_at && misLot.length === 1 && misLot[0].mpn === "MPN-B" && Number(misLot[0].qty) === 7]);
+
+const [{ id: mpnNew }] = await q(`insert into public.component_mpns(component_id, mpn, status) values ($1, 'MPN-NEW', 'pending') returning id`, [comp]);
+checks.push(["a pending MPN can't be activated by hand",
+  /approving it/.test((await tryQ(`update public.component_mpns set status = 'active' where id = $1`, [mpnNew])) ?? "")]);
+const [newLine] = await q(`insert into public.grn_lines(grn_id, component_id, qty_received, mpn_id, created_by) values ($1, $2, 4, $3, $4) returning id, mpn_check`, [grn, comp, mpnNew, admin]);
+checks.push([`a new MPN typed at GRN waits for approval (check ${newLine.mpn_check})`, newLine.mpn_check === "pending" && (await lotsOf(newLine.id)) === 0]);
+const [{ r: noReason }] = await q(`select public.decide_grn_mpn($1, false, '  ') as r`, [newLine.id]);
+checks.push([`rejecting needs a reason (${JSON.stringify(noReason)})`, /reason/.test(noReason?.error ?? "")]);
+const [{ r: rej }] = await q(`select public.decide_grn_mpn($1, false, 'Wrong maker') as r`, [newLine.id]);
+const gone = await q(`select 1 from public.grn_lines where id = $1 union all select 1 from public.component_mpns where id = $2`, [newLine.id, mpnNew]);
+checks.push([`rejecting removes the line and its new MPN (${JSON.stringify(rej)})`, rej?.ok === true && gone.length === 0]);
+
+await q(`update public.purchase_orders set status = 'sent' where id = $1`, [po2]);
+const [{ r: rev }] = await q(`select public.clone_po_revision($1, 'add', null, $2::jsonb, $3) as r`,
+  [po2, JSON.stringify({ component_id: comp, qty_ordered: 5, rate: 20, mpn_id: mpnB }), admin]);
+const revLines = rev?.id ? await q(`select cm.mpn from public.po_lines l left join public.component_mpns cm on cm.id = l.mpn_id where l.po_id = $1 order by cm.mpn`, [rev.id]) : [];
+checks.push([`PO revision keeps each line's MPN (${JSON.stringify(rev)} -> ${JSON.stringify(revLines.map((l) => l.mpn))})`,
+  revLines.length === 2 && revLines[0].mpn === "MPN-A" && revLines[1].mpn === "MPN-B"]);
+
 // Every lot that has an MPN breakdown adds up to what it holds.
 const off = await q(`select l.lot_code, l.qty_on_hand, sum(m.qty) mq from public.inventory_lots l
   join public.inventory_lot_mpns m on m.lot_id = l.id group by l.id having sum(m.qty) <> l.qty_on_hand`);

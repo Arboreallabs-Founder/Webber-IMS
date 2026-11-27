@@ -18,7 +18,7 @@ export default async function ComponentsPage() {
     supabase.from("inspection_templates").select("id, name").eq("is_active", true).order("name"),
     // One component can carry several MPNs (one per manufacturer it's sourced
     // from) — fetched separately since it's a child list, not a column.
-    supabase.from("component_mpns").select("component_id, mpn").order("created_at"),
+    supabase.from("component_mpns").select("component_id, mpn, status").order("created_at"),
     // Approved alternatives — symmetric, so a plain filter on component_id
     // already returns the full set regardless of which side it was added from.
     supabase.from("component_alternatives").select("component_id, alternative_id"),
@@ -31,8 +31,10 @@ export default async function ComponentsPage() {
   const templateLabel = new Map((templates ?? []).map((t) => [t.id, t.name]));
 
   const mpnsByComponent = new Map<string, string[]>();
+  const pendingMpns = new Set<string>();
   for (const m of mpnRows ?? []) {
     (mpnsByComponent.get(m.component_id) ?? mpnsByComponent.set(m.component_id, []).get(m.component_id)!).push(m.mpn);
+    if (m.status === "pending") pendingMpns.add(m.mpn);
   }
 
   const alternativesByComponent = new Map<string, string[]>();
@@ -50,7 +52,8 @@ export default async function ComponentsPage() {
       ...r,
       parent_assembly_label: r.parent_assembly_id ? assemblyLabel.get(r.parent_assembly_id) ?? "—" : "—",
       inspection_template_label: r.inspection_template_id ? templateLabel.get(r.inspection_template_id) ?? "—" : "—",
-      mpn_display: mpns.join(", "),
+      // A new MPN typed at GRN shows as pending until approved on its GRN line.
+      mpn_display: mpns.map((m) => (pendingMpns.has(m) ? `${m} (pending approval)` : m)).join(", "),
       // Textarea default value — one per line, so editing shows the same shape it's typed in.
       mpns: mpns.join("\n"),
       alternatives_display: altIds.map((id) => componentLabel.get(id) ?? "—").join(", "),

@@ -46,7 +46,7 @@ export async function submitIrn(fd: FormData): Promise<ActionResult> {
   if (newMpnText) {
     const { data: newMpn, error: mpnErr } = await supabase
       .from("component_mpns")
-      .insert({ component_id, mpn: newMpnText, created_by: p.id })
+      .insert({ component_id, mpn: newMpnText, status: "pending", created_by: p.id })
       .select("id").single();
     if (mpnErr) {
       return { error: mpnErr.message.includes("component_mpns_mpn_key") ? "This MPN already exists on another component." : mpnErr.message };

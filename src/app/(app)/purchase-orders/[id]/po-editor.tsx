@@ -22,6 +22,8 @@ type Line = {
   id: string;
   component_id: string | null;
   component_label: string;
+  mpn_id: string | null;
+  mpn_label: string | null;
   project_id: string | null;
   qty_ordered: number;
   qty_received: number;
@@ -44,11 +46,30 @@ function unitSuffix(qt: string | null | undefined, uom: string | null | undefine
   return uom || "";
 }
 
+/** MPN picker for a PO line: blank = any MPN of the part code. */
+function MpnSelect({ options, defaultValue }: { options: { id: string; mpn: string }[]; defaultValue: string }) {
+  if (options.length === 0) {
+    return (
+      <>
+        <input type="hidden" name="mpn_id" value="" />
+        <p className="flex h-9 items-center text-xs text-muted-foreground">No MPNs on this part code yet (Masters → Components).</p>
+      </>
+    );
+  }
+  return (
+    <Select name="mpn_id" defaultValue={defaultValue}>
+      <option value="">— any MPN —</option>
+      {options.map((m) => <option key={m.id} value={m.id}>{m.mpn}</option>)}
+    </Select>
+  );
+}
+
 export function PoEditor({
   poId,
   header,
   lines,
   components,
+  mpnsByComponent,
   vendors,
   projects,
   suggestions,
@@ -68,6 +89,8 @@ export function PoEditor({
   };
   lines: Line[];
   components: ComponentOpt[];
+  /** Each part code's approved MPNs — a line may name the one being ordered. */
+  mpnsByComponent: Record<string, { id: string; mpn: string }[]>;
   vendors: { id: string; name: string }[];
   projects: Opt[];
   suggestions: Record<string, Suggestion[]>;
@@ -304,7 +327,10 @@ export function PoEditor({
             ) : (
               shownLines.map((l) => (
                 <TableRow key={l.id}>
-                  <TableCell className="font-medium">{l.component_label}</TableCell>
+                  <TableCell className="font-medium">
+                    {l.component_label}
+                    {l.mpn_label && <span className="block text-xs font-normal text-muted-foreground">MPN {l.mpn_label}</span>}
+                  </TableCell>
                   <TableCell>{l.project_id ? projLabel.get(l.project_id) ?? "—" : <Badge variant="secondary">Stock</Badge>}</TableCell>
                   <TableCell>
                     {formatNumber(l.qty_ordered)}
@@ -384,6 +410,12 @@ export function PoEditor({
                 </p>
               )}
             </div>
+            {addComp && (
+              <div className="space-y-1.5">
+                <Label>MPN (optional)</Label>
+                <MpnSelect key={addComp} options={mpnsByComponent[addComp] ?? []} defaultValue="" />
+              </div>
+            )}
             {!stockOnly && (
               <div className="space-y-1.5">
                 <Label>Project tag (optional)</Label>
@@ -485,6 +517,15 @@ export function PoEditor({
                   ? "Price pending Admin approval — editing the rate will re-check it."
                   : `Price was rejected${editing.rejection_reason ? `: ${editing.rejection_reason}` : ""} — editing the rate will re-check it.`}
               </p>
+            )}
+            {editing.component_id && (
+              <div className="space-y-1.5">
+                <Label>MPN</Label>
+                <MpnSelect options={mpnsByComponent[editing.component_id] ?? []} defaultValue={editing.mpn_id ?? ""} />
+                {header.status !== "draft" && (
+                  <p className="text-xs text-muted-foreground">Changing the MPN on a sent PO creates a new revision.</p>
+                )}
+              </div>
             )}
             {!stockOnly && (
               <div className="space-y-1.5">

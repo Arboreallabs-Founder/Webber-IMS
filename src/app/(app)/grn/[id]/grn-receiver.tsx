@@ -15,9 +15,14 @@ import { Table, TableHeader, TableBody, TableRow, TableHead, TableCell } from "@
 import { MobileRowCard } from "@/components/ui/mobile-row-card";
 import { formatNumber } from "@/lib/utils";
 import { addGrnLine, type ActionResult } from "../actions";
+import { MpnApprovalActions } from "./mpn-approval-actions";
 
-type Posted = { id: string; component_label: string; qty: number; is_untagged: boolean; pending: boolean; lot_code: string | null; lot_id: string | null; blocked_project: string | null };
-type OpenPoEntry = { po_line_id: string; po_no: string; tag: string; project_id: string | null; remaining: number };
+type Posted = {
+  id: string; component_label: string; qty: number; is_untagged: boolean; pending: boolean; lot_code: string | null; lot_id: string | null; blocked_project: string | null;
+  /** MPN received, and — when the line waits for MPN approval (0119) — what the PO line ordered. */
+  mpn_label?: string | null; mpn_pending?: boolean; expected_mpn_label?: string | null;
+};
+type OpenPoEntry = { po_line_id: string; po_no: string; tag: string; project_id: string | null; remaining: number; mpn_id?: string | null; mpn_label?: string | null };
 type Component = { id: string; component_no: string; name: string; quantity_type: string; tracking_mode: string; inspection_template_id?: string | null };
 type OpenBox = { id: string; lot_code: string; qty_on_hand: number; container_no: string | null; location: string | null; mpns?: { label: string; qty: number }[] };
 type TemplateField = { id: string; label: string; field_type: string; options: string[] | null; is_required: boolean };
@@ -29,6 +34,20 @@ const IRN_STATUS_META: Record<string, { label: string; variant: "success" | "war
   pending_approval: { label: "Pending approval", variant: "warning" },
   rejected: { label: "Rejected", variant: "destructive" },
 };
+
+/** A line waiting for MPN approval: what's wrong, and Approve / Reject for an approver. */
+function MpnPendingCell({ grnId, line, canApprove }: { grnId: string; line: Posted; canApprove: boolean }) {
+  const why = line.expected_mpn_label
+    ? `PO orders ${line.expected_mpn_label}, received ${line.mpn_label ?? "no MPN"}`
+    : `New MPN ${line.mpn_label ?? ""}`.trim();
+  return (
+    <div className="flex flex-col items-start gap-1">
+      <Badge variant="warning">MPN approval pending</Badge>
+      <span className="text-xs text-muted-foreground">{why}</span>
+      {canApprove && <MpnApprovalActions grnId={grnId} lineId={line.id} summary={`${line.component_label} × ${formatNumber(line.qty)} — ${why}`} />}
+    </div>
+  );
+}
 
 function QtyHelperLabel({ qt }: { qt: string }) {
   if (qt === "length") return <span className="text-xs text-muted-foreground">Length/piece is auto-calculated from the total</span>;
@@ -56,6 +75,7 @@ export function GrnReceiver({
   vendorOptions,
   templateOptions,
   mpnsByComponent,
+  canApproveMpn = false,
   canSeeFinancials = false,
 }: {
   grnId: string;
@@ -81,6 +101,8 @@ export function GrnReceiver({
   templateOptions?: { value: string; label: string }[];
   /** This component's known MPNs (one WPC can be sourced from several manufacturers). */
   mpnsByComponent?: Record<string, { id: string; mpn: string }[]>;
+  /** This user is an MPN approver (Approval Rights → MPN, else Admin). */
+  canApproveMpn?: boolean;
   /** Shows Standard cost on the inline "new component" form. */
   canSeeFinancials?: boolean;
 }) {
@@ -178,6 +200,10 @@ export function GrnReceiver({
   const selectedPoLine = matchingPoLines.find((pl) => pl.po_line_id === selectedPoLineId);
   const enteredQty = qt === "nos" ? (Number(manualQty) || 0) : (derivedQty ?? 0);
   const overReceipt = !!selectedPoLine && enteredQty > selectedPoLine.remaining + 1e-6;
+  // A1: the PO line's MPN is pre-filled; anything else goes to MPN approval.
+  const expectedMpnId = selectedPoLine?.mpn_id ?? null;
+  const mpnMismatch = !!expectedMpnId && mpnId !== expectedMpnId;
+  const mpnIsNew = mpnId.startsWith("new:");
   // With a PO line attached the PO's rate is what gets registered, so a Unit
   // cost is only asked for (and only sent) on a PO-less receipt.
   const askUnitCost = canSeeFinancials && !!manualComp && !selectedPoLineId;
@@ -205,6 +231,14 @@ export function GrnReceiver({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [manualComp]);
 
+  // The PO line names the MPN ordered — pre-fill it (A1). Runs after the
+  // component-change reset above, which clears the MPN first.
+  React.useEffect(() => {
+    const line = matchingPoLines.find((pl) => pl.po_line_id === selectedPoLineId);
+    setMpnId(line?.mpn_id ?? "");
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedPoLineId]);
+
   // Picking an existing box supersedes location choice — a box only has one.
   // MPN stays independent: a box can hold more than one, so it's unaffected.
   React.useEffect(() => {
@@ -217,6 +251,9 @@ export function GrnReceiver({
     const res: ActionResult = await addGrnLine(fd);
     setBusy(null);
     if (res?.error) { setError(res.error); return; }
+    if (res?.status === "mpn_pending") {
+      setMessage("Line recorded — it waits for MPN approval before it is inwarded, and the GRN can't be signed until then.");
+    }
     onOk?.(); router.refresh();
   }
 
@@ -415,6 +452,17 @@ export function GrnReceiver({
                 {mpnOptions.length === 0 && (
                   <span className="text-xs text-muted-foreground">No MPNs recorded for this component yet — type one above to add it.</span>
                 )}
+                {mpnMismatch ? (
+                  <span className="flex items-start gap-1.5 text-xs text-amber-800">
+                    <AlertTriangle className="mt-0.5 size-3.5 shrink-0 text-amber-500" />
+                    {selectedPoLine?.po_no} orders MPN {selectedPoLine?.mpn_label ?? "—"}. A different MPN goes to MPN approval — it isn&apos;t inwarded, and the GRN can&apos;t be signed, until it&apos;s approved.
+                  </span>
+                ) : mpnIsNew ? (
+                  <span className="flex items-start gap-1.5 text-xs text-amber-800">
+                    <AlertTriangle className="mt-0.5 size-3.5 shrink-0 text-amber-500" />
+                    A new MPN needs approval before this line is inwarded.
+                  </span>
+                ) : null}
                 {existingBox && existingBox.mpns && existingBox.mpns.length > 0 && (
                   <span className="block text-xs text-muted-foreground">
                     This box currently has: {existingBox.mpns.map((m) => `${m.label} × ${formatNumber(m.qty)}`).join(", ")}
@@ -621,6 +669,7 @@ export function GrnReceiver({
                           <span className="text-green-800">
                             <span className="font-medium">{pl.po_no}</span>
                             {" · "}{pl.tag}
+                            {pl.mpn_label ? ` · MPN ${pl.mpn_label}` : ""}
                             {" · "}{formatNumber(pl.remaining)} remaining
                           </span>
                         </label>
@@ -688,9 +737,15 @@ export function GrnReceiver({
             </Link>
           )}
         </div>
-        {postedLines.some((l) => l.pending) && (
+        {postedLines.some((l) => l.mpn_pending) && (
           <p className="mb-3 rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900">
-            {postedLines.filter((l) => l.pending).length} line(s) below are recorded but not yet counted as
+            {postedLines.filter((l) => l.mpn_pending).length} line(s) wait for MPN approval — they aren&apos;t inwarded, and
+            this GRN can&apos;t be signed, until an MPN approver approves or rejects them.
+          </p>
+        )}
+        {postedLines.some((l) => l.pending && !l.mpn_pending) && (
+          <p className="mb-3 rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+            {postedLines.filter((l) => l.pending && !l.mpn_pending).length} line(s) below are recorded but not yet counted as
             stock — no lot, no QR — until this GRN carries every required signature.
           </p>
         )}
@@ -711,7 +766,10 @@ export function GrnReceiver({
                 <TableBody>
                   {postedLines.map((l) => (
                     <TableRow key={l.id}>
-                      <TableCell className="font-medium">{l.component_label}</TableCell>
+                      <TableCell className="font-medium">
+                        {l.component_label}
+                        {l.mpn_label && <span className="block text-xs font-normal text-muted-foreground">MPN {l.mpn_label}</span>}
+                      </TableCell>
                       <TableCell>{formatNumber(l.qty)}</TableCell>
                       <TableCell>
                         {l.is_untagged
@@ -721,7 +779,9 @@ export function GrnReceiver({
                           : <Badge variant="secondary">PO</Badge>}
                       </TableCell>
                       <TableCell>
-                        {l.lot_code && l.lot_id ? (
+                        {l.mpn_pending ? (
+                          <MpnPendingCell grnId={grnId} line={l} canApprove={canApproveMpn} />
+                        ) : l.lot_code && l.lot_id ? (
                           <Link href={`/inventory/lots/${l.lot_id}`} className="font-mono text-xs text-primary hover:underline">{l.lot_code}</Link>
                         ) : l.pending ? (
                           <Badge variant="warning">Pending signature</Badge>
@@ -748,9 +808,12 @@ export function GrnReceiver({
                   }
                   fields={[
                     { label: "Qty", value: formatNumber(l.qty) },
+                    ...(l.mpn_label ? [{ label: "MPN", value: l.mpn_label }] : []),
                     {
                       label: "Lot (QR)",
-                      value: l.lot_code && l.lot_id ? (
+                      value: l.mpn_pending ? (
+                        <MpnPendingCell grnId={grnId} line={l} canApprove={canApproveMpn} />
+                      ) : l.lot_code && l.lot_id ? (
                         <Link href={`/inventory/lots/${l.lot_id}`} className="font-mono text-xs text-primary hover:underline">{l.lot_code}</Link>
                       ) : l.pending ? (
                         <Badge variant="warning">Pending signature</Badge>

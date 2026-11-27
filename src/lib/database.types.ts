@@ -746,6 +746,7 @@ export type Database = {
       }
       component_mpns: {
         Row: {
+          status: string
           component_id: string
           created_at: string
           created_by: string | null
@@ -753,6 +754,7 @@ export type Database = {
           mpn: string
         }
         Insert: {
+          status?: string
           component_id: string
           created_at?: string
           created_by?: string | null
@@ -760,6 +762,7 @@ export type Database = {
           mpn: string
         }
         Update: {
+          status?: string
           component_id?: string
           created_at?: string
           created_by?: string | null
@@ -1390,6 +1393,9 @@ export type Database = {
       }
       grn_lines: {
         Row: {
+          mpn_check: string | null
+          mpn_checked_at: string | null
+          mpn_checked_by: string | null
           component_id: string | null
           created_at: string
           created_by: string | null
@@ -1412,6 +1418,9 @@ export type Database = {
           updated_at: string | null
         }
         Insert: {
+          mpn_check?: string | null
+          mpn_checked_at?: string | null
+          mpn_checked_by?: string | null
           component_id?: string | null
           created_at?: string
           created_by?: string | null
@@ -1434,6 +1443,9 @@ export type Database = {
           updated_at?: string | null
         }
         Update: {
+          mpn_check?: string | null
+          mpn_checked_at?: string | null
+          mpn_checked_by?: string | null
           component_id?: string | null
           created_at?: string
           created_by?: string | null
@@ -2774,6 +2786,7 @@ export type Database = {
       }
       po_lines: {
         Row: {
+          mpn_id: string | null
           amount: number | null
           approval_signature_data_url: string | null
           approval_status: Database["public"]["Enums"]["po_line_approval_status"]
@@ -2795,6 +2808,7 @@ export type Database = {
           updated_at: string | null
         }
         Insert: {
+          mpn_id?: string | null
           amount?: number | null
           approval_signature_data_url?: string | null
           approval_status?: Database["public"]["Enums"]["po_line_approval_status"]
@@ -2816,6 +2830,7 @@ export type Database = {
           updated_at?: string | null
         }
         Update: {
+          mpn_id?: string | null
           amount?: number | null
           approval_signature_data_url?: string | null
           approval_status?: Database["public"]["Enums"]["po_line_approval_status"]
@@ -2837,6 +2852,13 @@ export type Database = {
           updated_at?: string | null
         }
         Relationships: [
+          {
+            foreignKeyName: "po_lines_mpn_id_fkey"
+            columns: ["mpn_id"]
+            isOneToOne: false
+            referencedRelation: "component_mpns"
+            referencedColumns: ["id"]
+          },
           {
             foreignKeyName: "po_lines_approved_by_fkey"
             columns: ["approved_by"]
@@ -6177,6 +6199,11 @@ export type Database = {
       }
       resubmit_irn: {
         Args: { p_answers: Json; p_irn_id: string; p_submitter_id: string }
+        Returns: Json
+      }
+      can_approve_mpn: { Args: { p_user: string }; Returns: boolean }
+      decide_grn_mpn: {
+        Args: { p_approve: boolean; p_line_id: string; p_reason?: string }
         Returns: Json
       }
       sign_grn: {

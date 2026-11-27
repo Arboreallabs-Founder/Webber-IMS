@@ -53,7 +53,7 @@ export async function PoDetail({ id, scope }: { id: string; scope: "normal" | "c
     currentRevisionId = (lineage ?? []).find((r) => r.superseded_by === null)?.id ?? null;
   }
 
-  const [{ data: lines }, components, vendorsAll, { data: projects }, vcs, customers, lastRates, { data: mySignatures }] =
+  const [{ data: lines }, components, vendorsAll, { data: projects }, vcs, customers, lastRates, { data: mySignatures }, mpnRows] =
     await Promise.all([
       supabase.from("po_lines").select("*").eq("po_id", id).order("created_at"),
       getComponents(finance),
@@ -63,7 +63,14 @@ export async function PoDetail({ id, scope }: { id: string; scope: "normal" | "c
       getCustomers(),
       finance ? readAll((f, t) => supabase.from("v_last_component_rate").select("component_id, rate").order("component_id").range(f, t)) : Promise.resolve([] as { component_id: string | null; rate: number | null }[]),
       profile ? supabase.from("signatures").select("id, label, method, image_data_url, is_default").eq("user_id", profile.id).order("is_default", { ascending: false }) : Promise.resolve({ data: [] }),
+      readAll((f, t) => supabase.from("component_mpns").select("id, component_id, mpn, status").order("id").range(f, t)),
     ]);
+  // MPN per PO line (A1): a line may name one of its part code's approved MPNs.
+  const mpnLabel = new Map(mpnRows.map((m) => [m.id, m.mpn]));
+  const mpnsByComponent: Record<string, { id: string; mpn: string }[]> = {};
+  for (const m of [...mpnRows].sort((a, b) => a.mpn.localeCompare(b.mpn))) {
+    if (m.status === "active") (mpnsByComponent[m.component_id] ??= []).push({ id: m.id, mpn: m.mpn });
+  }
   const signingState = await getSigningState("po", id, po.created_by, profile?.id ?? null);
   const inProgress = ["draft", "pending_signature"].includes(po.status);
   const isBackfill = !signingState.fullySigned && !inProgress;
@@ -96,6 +103,8 @@ export async function PoDetail({ id, scope }: { id: string; scope: "normal" | "c
     id: l.id,
     component_id: l.component_id,
     component_label: l.component_id ? compLabel.get(l.component_id) ?? "—" : "—",
+    mpn_id: l.mpn_id,
+    mpn_label: l.mpn_id ? mpnLabel.get(l.mpn_id) ?? null : null,
     project_id: l.project_id,
     qty_ordered: l.qty_ordered,
     qty_received: l.qty_received,
@@ -213,6 +222,7 @@ export async function PoDetail({ id, scope }: { id: string; scope: "normal" | "c
             }}
             lines={lineRows}
             components={pickerComponents}
+            mpnsByComponent={mpnsByComponent}
             vendors={vendors ?? []}
             projects={isConsumables ? [] : (projects ?? []).map((p) => ({ id: p.id, label: projectLabel({ project_no: p.project_no, customer_name: p.customer_id ? custName.get(p.customer_id) ?? null : null }) }))}
             stockOnly={isConsumables}

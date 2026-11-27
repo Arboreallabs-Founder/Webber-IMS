@@ -7,6 +7,9 @@ import { upsert, remove } from "./actions";
 const DOC_TYPE_LABEL: Record<string, string> = {
   po: "Purchase Order",
   grn: "GRN",
+  // Not a signature slot: anyone listed here (either slot) approves an MPN
+  // received differently from its PO line, or new at GRN. None listed → Admin.
+  mpn: "MPN approval",
 };
 const SLOT_LABEL: Record<number, string> = { 2: "2nd signer", 3: "3rd signer" };
 
@@ -60,7 +63,7 @@ export default async function ApprovalRightsPage() {
     <div>
       <PageHeader
         title="Approval Rights"
-        description="Who must sign off Purchase Orders and GRNs before the creator's own signature (slot 1) is enough. The creator always signs first; a document is sent/printable once every configured slot below is signed."
+        description="Who must sign off Purchase Orders and GRNs before the creator's own signature (slot 1) is enough. The creator always signs first; a document is sent/printable once every configured slot below is signed. MPN approval: whoever is listed (either slot) approves an MPN that differs from its PO line or is new at GRN — with nobody listed, any Admin."
       />
       <CrudManager
         title="Approval Rights"

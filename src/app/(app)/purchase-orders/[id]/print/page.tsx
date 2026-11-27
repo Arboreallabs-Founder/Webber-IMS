@@ -60,7 +60,7 @@ export default async function PoPrintPage({
     : { data: null };
 
   const [{ data: lines }, { data: vendor }] = await Promise.all([
-    supabase.from("po_lines").select("component_id, project_id, qty_ordered, rate, amount, approval_status").eq("po_id", id).order("created_at"),
+    supabase.from("po_lines").select("component_id, project_id, qty_ordered, rate, amount, approval_status, component_mpns(mpn)").eq("po_id", id).order("created_at"),
     po.vendor_id ? supabase.from("vendors").select("name, address, contact, gst_no").eq("id", po.vendor_id).maybeSingle() : Promise.resolve({ data: null }),
   ]);
 
@@ -109,9 +109,12 @@ export default async function PoPrintPage({
 
   const lineRows = (lines ?? []).map((l, i) => {
     const c = l.component_id ? compById.get(l.component_id) : null;
+    // The MPN being ordered, when the line names one (A1) — the supplier needs it.
+    const mpnRow = l.component_mpns as unknown as { mpn: string } | { mpn: string }[] | null;
+    const mpn = Array.isArray(mpnRow) ? mpnRow[0]?.mpn : mpnRow?.mpn;
     return {
       sr: i + 1,
-      item: c ? `${c.component_no} — ${c.name}` : "—",
+      item: (c ? `${c.component_no} — ${c.name}` : "—") + (mpn ? ` · MPN ${mpn}` : ""),
       uom: c?.uom ?? "",
       qty: Number(l.qty_ordered ?? 0),
       rate: Number(l.rate ?? 0),

@@ -199,6 +199,7 @@ export async function addPoLine(fd: FormData): Promise<ActionResult> {
   if (amount == null && rate != null) amount = rate * qty;
   const project_id = String(fd.get("project_id") ?? "") || null;
   const expected_date = String(fd.get("expected_date") ?? "") || null;
+  const mpn_id = String(fd.get("mpn_id") ?? "") || null;
 
   const supabase = await createClient();
   const { data: po } = await supabase.from("purchase_orders").select("status").eq("id", po_id).single();
@@ -209,7 +210,7 @@ export async function addPoLine(fd: FormData): Promise<ActionResult> {
       p_old_po_id: po_id,
       p_kind: "add",
       p_line_id: null,
-      p_patch: { component_id, project_id, qty_ordered: qty, rate, amount, expected_date },
+      p_patch: { component_id, project_id, qty_ordered: qty, rate, amount, expected_date, mpn_id },
       p_actor: p.id,
     });
     if (error) return { error: error.message };
@@ -222,7 +223,7 @@ export async function addPoLine(fd: FormData): Promise<ActionResult> {
   if (po.status !== "draft") return { error: LOCKED_PO_ERROR };
 
   const { error } = await supabase.from("po_lines").insert({
-    po_id, component_id, project_id, qty_ordered: qty, rate, amount, expected_date, created_by: p.id,
+    po_id, component_id, project_id, qty_ordered: qty, rate, amount, expected_date, mpn_id, created_by: p.id,
   });
   if (error) return { error: error.message };
   await recomputePoTotal(supabase, po_id);
@@ -246,25 +247,28 @@ export async function updatePoLine(fd: FormData): Promise<ActionResult> {
   const supabase = await createClient();
   const [{ data: po }, { data: line }] = await Promise.all([
     supabase.from("purchase_orders").select("status").eq("id", po_id).single(),
-    supabase.from("po_lines").select("component_id, qty_ordered, rate").eq("id", id).single(),
+    supabase.from("po_lines").select("component_id, qty_ordered, rate, mpn_id").eq("id", id).single(),
   ]);
   if (!po) return { error: "PO not found." };
   if (!line) return { error: "Line not found." };
+  // Not sent by a form that has no MPN field → keep the line's own.
+  const mpn_id = fd.has("mpn_id") ? String(fd.get("mpn_id") ?? "") || null : line.mpn_id;
 
-  // "What was ordered" — component/qty/rate — is what triggers a revision
+  // "What was ordered" — component/qty/rate/MPN — is what triggers a revision
   // on a sent PO. project_id/expected_date aren't part of the order itself
   // and always save in place.
   const contentChanged =
     (component_id ?? line.component_id) !== line.component_id ||
     qty !== Number(line.qty_ordered) ||
-    rate !== (line.rate == null ? null : Number(line.rate));
+    rate !== (line.rate == null ? null : Number(line.rate)) ||
+    mpn_id !== line.mpn_id;
 
   if (EDITABLE_SENT_STATUSES.includes(po.status) && contentChanged) {
     const { data: result, error } = await supabase.rpc("clone_po_revision", {
       p_old_po_id: po_id,
       p_kind: "update",
       p_line_id: id,
-      p_patch: { component_id, project_id, qty_ordered: qty, rate, amount, expected_date },
+      p_patch: { component_id, project_id, qty_ordered: qty, rate, amount, expected_date, mpn_id },
       p_actor: p.id,
     });
     if (error) return { error: error.message };
@@ -278,7 +282,7 @@ export async function updatePoLine(fd: FormData): Promise<ActionResult> {
 
   const { error } = await supabase
     .from("po_lines")
-    .update({ project_id, qty_ordered: qty, rate, amount, expected_date })
+    .update({ project_id, qty_ordered: qty, rate, amount, expected_date, mpn_id })
     .eq("id", id);
   if (error) return { error: error.message };
   await recomputePoTotal(supabase, po_id);
