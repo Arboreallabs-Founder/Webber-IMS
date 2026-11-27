@@ -23,7 +23,7 @@ type Posted = {
   mpn_label?: string | null; mpn_pending?: boolean; expected_mpn_label?: string | null;
 };
 type OpenPoEntry = { po_line_id: string; po_no: string; tag: string; project_id: string | null; remaining: number; mpn_id?: string | null; mpn_label?: string | null };
-type Component = { id: string; component_no: string; name: string; quantity_type: string; tracking_mode: string; inspection_template_id?: string | null };
+type Component = { id: string; component_no: string; name: string; quantity_type: string; tracking_mode: string; inspection_template_id?: string | null; is_consumable?: boolean | null };
 type OpenBox = { id: string; lot_code: string; qty_on_hand: number; container_no: string | null; location: string | null; mpns?: { label: string; qty: number }[] };
 type TemplateField = { id: string; label: string; field_type: string; options: string[] | null; is_required: boolean };
 type IrnRow = { id: string; irn_no: string; component_label: string; qty: number; status: string; generated_by: string; rejection_reason: string | null };
@@ -76,6 +76,7 @@ export function GrnReceiver({
   templateOptions,
   mpnsByComponent,
   canApproveMpn = false,
+  canInwardWithoutMpn = false,
   canSeeFinancials = false,
 }: {
   grnId: string;
@@ -103,6 +104,8 @@ export function GrnReceiver({
   mpnsByComponent?: Record<string, { id: string; mpn: string }[]>;
   /** This user is an MPN approver (Approval Rights → MPN, else Admin). */
   canApproveMpn?: boolean;
+  /** A6: this user may receive a line with no MPN. */
+  canInwardWithoutMpn?: boolean;
   /** Shows Standard cost on the inline "new component" form. */
   canSeeFinancials?: boolean;
 }) {
@@ -204,6 +207,9 @@ export function GrnReceiver({
   const expectedMpnId = selectedPoLine?.mpn_id ?? null;
   const mpnMismatch = !!expectedMpnId && mpnId !== expectedMpnId;
   const mpnIsNew = mpnId.startsWith("new:");
+  // A6: MPN is mandatory unless the part is a consumable or the user may skip it.
+  const mpnRequired = !!manualComp && !selectedComp?.is_consumable && !canInwardWithoutMpn;
+  const mpnMissing = mpnRequired && !mpnId;
   // With a PO line attached the PO's rate is what gets registered, so a Unit
   // cost is only asked for (and only sent) on a PO-less receipt.
   const askUnitCost = canSeeFinancials && !!manualComp && !selectedPoLineId;
@@ -439,7 +445,7 @@ export function GrnReceiver({
                 genuinely hold more than one MPN mixed together. */}
             {mpnRelevant && (
               <div className="space-y-1.5">
-                <Label>MPN (Manufacturer Part No.)</Label>
+                <Label>MPN (Manufacturer Part No.){mpnRequired ? " *" : " — optional"}</Label>
                 <Combobox
                   items={mpnOptions.map((m) => ({ value: m.id, label: m.mpn }))}
                   name="mpn_id"
@@ -451,6 +457,9 @@ export function GrnReceiver({
                 />
                 {mpnOptions.length === 0 && (
                   <span className="text-xs text-muted-foreground">No MPNs recorded for this component yet — type one above to add it.</span>
+                )}
+                {!mpnRequired && !mpnId && manualComp && !selectedComp?.is_consumable && (
+                  <span className="block text-xs text-muted-foreground">Left blank, this stock is recorded as &ldquo;MPN: unspecified&rdquo;.</span>
                 )}
                 {mpnMismatch ? (
                   <span className="flex items-start gap-1.5 text-xs text-amber-800">
@@ -719,9 +728,10 @@ export function GrnReceiver({
 
             <div className="flex items-center gap-2">
               <Button type="submit" variant="secondary"
-                loading={busy === "manual"} disabled={(qt !== "nos" && derivedQty === null) || overReceipt}>
+                loading={busy === "manual"} disabled={(qt !== "nos" && derivedQty === null) || overReceipt || mpnMissing}>
                 <Plus className="size-4" /> {needsInspection ? "Submit for inspection" : "Add line"}
               </Button>
+              {mpnMissing && <span className="text-xs text-muted-foreground">Pick or type the MPN received first.</span>}
             </div>
           </form>
         </section>

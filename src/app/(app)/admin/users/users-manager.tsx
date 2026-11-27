@@ -23,6 +23,7 @@ type AppUser = {
   is_factory_admin: boolean;
   is_active: boolean;
   created_at: string;
+  can_inward_without_mpn?: boolean;
 };
 
 const ROLE_OPTIONS = ROLE_CHOICES;
@@ -81,7 +82,10 @@ export function UsersManager({ users }: { users: AppUser[] }) {
             <TableRow key={u.id}>
               <TableCell className="font-medium">{u.full_name ?? "—"}</TableCell>
               <TableCell className="text-muted-foreground">{u.email}</TableCell>
-              <TableCell><Badge>{roleLabel(u)}</Badge></TableCell>
+              <TableCell>
+                <Badge>{roleLabel(u)}</Badge>
+                {u.can_inward_without_mpn && <Badge variant="outline" className="ml-1.5">No-MPN inward</Badge>}
+              </TableCell>
               <TableCell>
                 {u.is_active ? <Badge variant="success">Active</Badge> : <Badge variant="destructive">Inactive</Badge>}
               </TableCell>
@@ -131,6 +135,13 @@ export function UsersManager({ users }: { users: AppUser[] }) {
             <label className="flex items-center gap-2">
               <input type="checkbox" name="is_active" defaultChecked={editing.is_active} className="size-4 rounded border-input" />
               <span className="text-sm font-medium">Active (can sign in)</span>
+            </label>
+            <label className="flex items-start gap-2">
+              <input type="checkbox" name="can_inward_without_mpn" defaultChecked={!!editing.can_inward_without_mpn} className="mt-0.5 size-4 rounded border-input" />
+              <span className="text-sm">
+                <span className="font-medium">Inward without MPN</span>
+                <span className="block text-xs text-muted-foreground">May receive a GRN line with no MPN — for fixed parts whose MPN varies. That stock shows as &ldquo;MPN: unspecified&rdquo;.</span>
+              </span>
             </label>
             <FormFooter error={error} pending={pending} onCancel={() => setEditing(null)} />
           </form>

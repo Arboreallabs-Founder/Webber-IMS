@@ -21,12 +21,15 @@ export function ScanConsume({
   projectNo,
   requireReason,
   requiredByComponent,
+  requiredMpnsByComponent = {},
 }: {
   requisitionId: string;
   projectId: string | null;
   projectNo: string | null;
   requireReason: boolean;
   requiredByComponent: Record<string, number>;
+  /** A2: when every line for a part names an MPN, the scan must take one of these. */
+  requiredMpnsByComponent?: Record<string, string[]>;
 }) {
   const router = useRouter();
   const [lot, setLot] = React.useState<ResolvedLot | null>(null);
@@ -40,6 +43,21 @@ export function ScanConsume({
   const [pending, setPending] = React.useState(false);
   const [busy, setBusy] = React.useState(false);
   const [notice, setNotice] = React.useState<string | null>(null);
+  const [mpnId, setMpnId] = React.useState("");
+
+  // A2: the MPNs this box can give for this project, narrowed to what the
+  // requisition asks for when its lines name an MPN.
+  const requiredMpns = lot?.component_id ? requiredMpnsByComponent[lot.component_id] : undefined;
+  const mpnChoices = (lot?.mpns ?? []).filter((m) => !requiredMpns || requiredMpns.includes(m.id));
+  const chosenMpn = mpnChoices.find((m) => m.id === mpnId);
+  // A pick is needed when the box mixes MPNs, or the requisition names one.
+  const mpnNeeded = !!lot && ((lot.mpns ?? []).length > 1 || !!requiredMpns);
+  const cap = chosenMpn ? Math.min(chosenMpn.available, lot?.available_qty ?? 0) : lot?.available_qty ?? 0;
+
+  function pickMpn(id: string) {
+    setMpnId(id);
+    if (lot) applyQty(lot, id);
+  }
 
   async function handleDetect(code: string) {
     setPending(true);
@@ -52,14 +70,32 @@ export function ScanConsume({
     const resolved = res.lot ?? null;
     setLot(resolved);
     setReason("");
+    setMpnId("");
 
+    if (!resolved) { setQtyLocked(true); setQty(0); setQtyNote(null); return; }
+
+    const req = resolved.component_id ? requiredMpnsByComponent[resolved.component_id] : undefined;
+    const choices = resolved.mpns.filter((m) => !req || req.includes(m.id));
+    if (req && choices.length === 0) {
+      setQtyLocked(true);
+      setQty(0);
+      setQtyNote("This box doesn't hold the MPN this requisition asks for — scan another box.");
+      return;
+    }
+    // One possible MPN: take it without asking.
+    const only = choices.length === 1 ? choices[0].id : "";
+    setMpnId(only);
+    applyQty(resolved, only);
+  }
+
+  /** Quantity rules for a scanned box — against one MPN's stock once it's picked. */
+  function applyQty(resolved: ResolvedLot, mpn: string) {
     setQtyLocked(true);
-    if (!resolved) { setQty(0); setQtyNote(null); return; }
-
     // available_qty is what this project may take from the box: its own
     // reservation inside it plus the box's open stock. Stock reserved for
     // another project is already left out by resolveLot.
-    const available = resolved.available_qty;
+    const m = mpn ? resolved.mpns.find((x) => x.id === mpn) : undefined;
+    const available = m ? Math.min(m.available, resolved.available_qty) : resolved.available_qty;
     const onRequisition = !!resolved.component_id && resolved.component_id in requiredByComponent;
     const required = onRequisition ? requiredByComponent[resolved.component_id!] : 0;
 
@@ -97,6 +133,7 @@ export function ScanConsume({
     fd.set("requisition_id", requisitionId);
     if (projectId) fd.set("project_id", projectId);
     if (reason.trim()) fd.set("note", reason.trim());
+    if (mpnId) fd.set("mpn_id", mpnId);
     const res = await consumeLot(fd);
     setBusy(false);
     if (res?.error) { setError(res.error); return; }
@@ -109,6 +146,7 @@ export function ScanConsume({
     setQty(0);
     setQtyNote(null);
     setReason("");
+    setMpnId("");
     router.refresh();
   }
 
@@ -145,6 +183,23 @@ export function ScanConsume({
                 )}
               </div>
             </div>
+            {mpnNeeded && mpnChoices.length > 0 && (
+              <div className="space-y-1.5">
+                <Label className="block text-xs">MPN being taken{requiredMpns ? " (as the requisition asks)" : " — this box holds more than one"}</Label>
+                <div className="flex flex-wrap gap-2">
+                  {mpnChoices.map((m) => (
+                    <button
+                      key={m.id}
+                      type="button"
+                      onClick={() => pickMpn(m.id)}
+                      className={`rounded-md border px-2.5 py-1.5 text-sm ${mpnId === m.id ? "border-primary bg-primary/10 font-medium" : "border-border"}`}
+                    >
+                      {m.mpn} <span className="text-xs text-muted-foreground">· {m.available} here</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
             <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-end">
               <div className="w-full sm:w-28">
                 <Label className="mb-1 block text-xs">Qty to consume</Label>
@@ -155,9 +210,9 @@ export function ScanConsume({
                     type="number"
                     step="any"
                     min="0"
-                    max={lot.available_qty}
+                    max={cap}
                     value={qty || ""}
-                    onChange={(e) => setQty(Math.min(Math.max(Number(e.target.value) || 0, 0), lot.available_qty))}
+                    onChange={(e) => setQty(Math.min(Math.max(Number(e.target.value) || 0, 0), cap))}
                     autoFocus
                   />
                 )}
@@ -168,7 +223,7 @@ export function ScanConsume({
                   <Input value={reason} onChange={(e) => setReason(e.target.value)} placeholder="R&D, sample showing…" />
                 </div>
               )}
-              <Button className="w-full sm:w-auto" loading={busy} disabled={qty <= 0} onClick={handleConsume}>
+              <Button className="w-full sm:w-auto" loading={busy} disabled={qty <= 0 || (mpnNeeded && mpnChoices.length > 0 && !mpnId)} onClick={handleConsume}>
                 <MinusCircle className="size-4" /> Consume
               </Button>
             </div>

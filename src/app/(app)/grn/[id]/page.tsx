@@ -34,7 +34,7 @@ export default async function GrnDetailPage({ params }: { params: Promise<{ id: 
   const [{ data: grnLines }, components, { data: projects }, vendor, { data: allOpenPoLines }, { data: vendorComps }, allVendors, { data: inspectionTemplates }] =
     await Promise.all([
       supabase.from("grn_lines").select("*").eq("grn_id", id).order("created_at"),
-      readAll((f, t) => supabase.from("components").select("id, component_no, name, quantity_type, tracking_mode, inspection_template_id").order("component_no").order("id").range(f, t)),
+      readAll((f, t) => supabase.from("components").select("id, component_no, name, quantity_type, tracking_mode, inspection_template_id, is_consumable").order("component_no").order("id").range(f, t)),
       supabase.from("projects").select("id, project_no").order("project_no"),
       grn.vendor_id ? supabase.from("vendors").select("name").eq("id", grn.vendor_id).maybeSingle() : Promise.resolve({ data: null }),
       // All open PO lines system-wide for component lookup
@@ -57,9 +57,11 @@ export default async function GrnDetailPage({ params }: { params: Promise<{ id: 
   // the receiving form offers whichever ones this component already has.
   // A new MPN typed at a GRN stays pending until approved (0119) — still
   // offered, marked, since picking it again just waits for the same approval.
-  const [mpnRows, { data: canApproveMpn }] = await Promise.all([
+  const [mpnRows, { data: canApproveMpn }, { data: me }] = await Promise.all([
     readAll((f, t) => supabase.from("component_mpns").select("id, component_id, mpn, status").order("created_at").order("id").range(f, t)),
     profile ? supabase.rpc("can_approve_mpn", { p_user: profile.id }) : Promise.resolve({ data: false }),
+    // A6: may this user receive a line with no MPN?
+    profile ? supabase.from("profiles").select("can_inward_without_mpn").eq("id", profile.id).maybeSingle() : Promise.resolve({ data: null }),
   ]);
   const mpnLabel = new Map(mpnRows.map((m) => [m.id, m.mpn]));
   const mpnsByComponent: Record<string, { id: string; mpn: string }[]> = {};
@@ -286,6 +288,7 @@ export default async function GrnDetailPage({ params }: { params: Promise<{ id: 
         templateOptions={templateOptions}
         mpnsByComponent={mpnsByComponent}
         canApproveMpn={!!canApproveMpn}
+        canInwardWithoutMpn={!!me?.can_inward_without_mpn}
         canSeeFinancials={canSeeFinancials(role)}
       />
     </div>

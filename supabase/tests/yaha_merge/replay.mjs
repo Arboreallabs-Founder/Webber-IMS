@@ -75,6 +75,8 @@ const q = async (s, p) => (await db.query(s, p)).rows;
 const [{ id: admin }] = await q(`insert into auth.users(email) values ('a@x') returning id`);
 await db.exec(`insert into public.profiles(id, full_name, role) values ('${admin}', 'Admin', 'admin') on conflict (id) do update set role = 'admin'`);
 await db.exec(`select set_config('test.uid', '${admin}', false)`);
+// The smoke tests below receive some lines with no MPN (0122 makes that a permission).
+await db.exec(`update public.profiles set can_inward_without_mpn = true where id = '${admin}'`).catch(() => {});
 
 const [{ id: comp }] = await q(`insert into public.components(component_no, name) values ('119ER', 'RES 47K') returning id`);
 const [{ id: mpnA }] = await q(`insert into public.component_mpns(component_id, mpn) values ($1, 'MPN-A') returning id`, [comp]);
@@ -150,6 +152,34 @@ boxM = await mpnOf(box.id);
 const [boxNow] = await q(`select qty_on_hand from public.inventory_lots where id = $1`, [box.id]);
 checks.push([`unissue moves MPNs back into the box (${JSON.stringify(unissued)}; box ${boxNow.qty_on_hand} = ${JSON.stringify(boxM)})`,
   Number(boxNow.qty_on_hand) === 120 && boxM["MPN-A"] === 90 && boxM["MPN-B"] === 30]);
+
+// ---- A3 (0120): ledger entries carry their MPN ----
+const movMpns = async (movementId) => Object.fromEntries((await q(
+  `select cm.mpn, m.qty from public.stock_movement_mpns m join public.component_mpns cm on cm.id = m.mpn_id where m.movement_id = $1`, [movementId]))
+  .map((r) => [r.mpn, Number(r.qty)]));
+const [boxReceipt] = await q(`select id from public.stock_movements where lot_id = $1 and movement_type = 'receipt' order by performed_at, id limit 1`, [box.id]);
+checks.push([`a GRN receipt logs its MPN (${JSON.stringify(await movMpns(boxReceipt.id))})`, (await movMpns(boxReceipt.id))["MPN-A"] === 100]);
+const transfers = await q(`select id, qty from public.stock_movements where movement_type = 'transfer' and (lot_id = $1 or lot_id in (select id from public.inventory_lots where source_lot_id = $1)) order by performed_at, id`, [box.id]);
+const tSums = await Promise.all(transfers.map(async (t) => [Math.abs(Number(t.qty)), sum(await movMpns(t.id))]));
+checks.push([`every reserve/release transfer logs its MPNs on both sides (${JSON.stringify(tSums)})`,
+  transfers.length >= 2 && tSums.every(([a, b]) => a === b)]);
+const [revMove] = await q(`select id from public.stock_movements where reference_type = 'consumption_reversal' limit 1`);
+checks.push([`a reversal logs what it put back (${JSON.stringify(await movMpns(revMove.id))})`, sum(await movMpns(revMove.id)) === 25]);
+
+// ---- A2 (0121): consume a chosen MPN, and requisitions can ask for one ----
+const [{ r: takeB }] = await q(`select public.consume_from_lot($1, $2, 5, null, null, $3) as r`, [box.id, blockProj.id, mpnB]);
+boxM = await mpnOf(box.id);
+checks.push([`consuming MPN-B takes only MPN-B (${JSON.stringify(takeB)}, box ${JSON.stringify(boxM)})`,
+  takeB?.ok === true && takeB.mpn === "MPN-B" && boxM["MPN-B"] === 25 && boxM["MPN-A"] === 90]);
+const [{ r: tooMuchB }] = await q(`select public.consume_from_lot($1, $2, 26, null, null, $3) as r`, [box.id, blockProj.id, mpnB]);
+checks.push([`can't take more of an MPN than the box holds (${JSON.stringify(tooMuchB)})`, /Only 25 available/.test(tooMuchB?.error ?? "")]);
+const [req2] = await q(`insert into public.requisitions(req_no, project_id, requested_by, created_by) values ('REQ/T/2', $1, $2, $2) returning id`, [blockProj.id, admin]);
+await q(`insert into public.requisition_lines(requisition_id, component_id, qty, mpn_id) values ($1, $2, 3, $3)`, [req2.id, comp, mpnA]);
+const [{ r: wrongMpn }] = await q(`select public.consume_from_lot($1, $2, 1, $3, null, $4) as r`, [box.id, blockProj.id, req2.id, mpnB]);
+checks.push([`a requisition asking for MPN-A refuses MPN-B (${JSON.stringify(wrongMpn)})`, /asks for MPN MPN-A/.test(wrongMpn?.error ?? "")]);
+const [{ r: autoA }] = await q(`select public.consume_from_lot($1, $2, 3, $3) as r`, [box.id, blockProj.id, req2.id]);
+boxM = await mpnOf(box.id);
+checks.push([`…and with no MPN picked uses MPN-A (${JSON.stringify(autoA)}, box ${JSON.stringify(boxM)})`, autoA?.mpn === "MPN-A" && boxM["MPN-A"] === 87]);
 
 // A GRN that isn't fully signed yet creates no stock and no QR (YAHA 0096).
 const [{ id: grn2 }] = await q(`insert into public.grns(grn_no, created_by) values ('GRN/TEST/2', $1) returning id`, [admin]);
@@ -240,6 +270,39 @@ const [{ r: rev }] = await q(`select public.clone_po_revision($1, 'add', null, $
 const revLines = rev?.id ? await q(`select cm.mpn from public.po_lines l left join public.component_mpns cm on cm.id = l.mpn_id where l.po_id = $1 order by cm.mpn`, [rev.id]) : [];
 checks.push([`PO revision keeps each line's MPN (${JSON.stringify(rev)} -> ${JSON.stringify(revLines.map((l) => l.mpn))})`,
   revLines.length === 2 && revLines[0].mpn === "MPN-A" && revLines[1].mpn === "MPN-B"]);
+
+// ---- A6 (0122): MPN required at inward unless the user may skip it ----
+const [{ id: floorU }] = await q(`insert into auth.users(email) values ('f@x') returning id`);
+await q(`insert into public.profiles(id, full_name, role) values ($1, 'Floor', 'floor') on conflict (id) do update set role = 'floor'`, [floorU]);
+checks.push(["a GRN line with no MPN is refused without the permission",
+  /Inward without MPN/.test((await tryQ(`insert into public.grn_lines(grn_id, component_id, qty_received, created_by) values ($1, $2, 1, $3)`, [grn, comp, floorU])) ?? "")]);
+const [{ id: consumable }] = await q(`insert into public.components(component_no, name, is_consumable) values ('119CON', 'GLOVES', true) returning id`).catch(() => [{ id: null }]);
+checks.push(["…but a consumable needs no MPN", consumable && (await tryQ(`insert into public.grn_lines(grn_id, component_id, qty_received, created_by) values ($1, $2, 1, $3)`, [grn, consumable, floorU])) === null]);
+await q(`update public.profiles set can_inward_without_mpn = true where id = $1`, [floorU]);
+checks.push(["…and a user with the permission can inward without one",
+  (await tryQ(`insert into public.grn_lines(grn_id, component_id, qty_received, created_by) values ($1, $2, 1, $3)`, [grn, comp, floorU])) === null]);
+
+// ---- A8 (0124): soft delete, and a Team Lead's request needs approval ----
+const [{ id: tl }] = await q(`insert into auth.users(email) values ('t@x') returning id`);
+await q(`insert into public.profiles(id, full_name, role) values ($1, 'TL', 'team_lead') on conflict (id) do update set role = 'team_lead'`, [tl]);
+const [{ id: poDel }] = await q(`insert into public.purchase_orders(po_no, created_by) values (public.peek_next_po_no(), $1) returning id`, [admin]);
+await q(`insert into public.po_lines(po_id, component_id, qty_ordered, rate) values ($1, $2, 5, 1)`, [poDel, comp]);
+await db.exec(`select set_config('test.uid', '${tl}', false)`);
+const [{ r: req8 }] = await q(`select public.delete_po($1, 'Raised twice') as r`, [poDel]);
+const [stillThere] = await q(`select deleted_at, delete_requested_at from public.purchase_orders where id = $1`, [poDel]);
+checks.push([`a Team Lead's delete is a request (${JSON.stringify(req8)})`, req8?.requested === true && !stillThere.deleted_at && !!stillThere.delete_requested_at]);
+const [{ r: tlDecide }] = await q(`select public.decide_po_delete($1, true) as r`, [poDel]);
+checks.push([`a Team Lead can't approve it (${JSON.stringify(tlDecide)})`, /Only Admin/.test(tlDecide?.error ?? "")]);
+await db.exec(`select set_config('test.uid', '${admin}', false)`);
+const [{ r: ok8 }] = await q(`select public.decide_po_delete($1, true) as r`, [poDel]);
+const [gone8] = await q(`select deleted_at, status, (select bool_and(line_status = 'cancelled') from public.po_lines where po_id = $1) lines_cancelled from public.purchase_orders where id = $1`, [poDel]);
+checks.push([`approving soft-deletes it, cancelled with its lines (${JSON.stringify(ok8)})`, ok8?.ok === true && !!gone8.deleted_at && gone8.status === "cancelled" && gone8.lines_cancelled]);
+const [{ r: withGrn }] = await q(`select public.delete_po($1, 'oops') as r`, [po2]);
+checks.push([`a PO with goods received can't be deleted (${JSON.stringify(withGrn)})`, /already been received/.test(withGrn?.error ?? "")]);
+const [{ r: noDelReason }] = await q(`select public.delete_po($1, ' ') as r`, [po2]);
+checks.push(["deleting needs a reason", /reason/.test(noDelReason?.error ?? "")]);
+const delList = await q(`select po_no from public.deleted_purchase_orders()`);
+checks.push([`deleted POs are listed for Admin (${delList.length})`, delList.length === 1]);
 
 // Every lot that has an MPN breakdown adds up to what it holds.
 const off = await q(`select l.lot_code, l.qty_on_hand, sum(m.qty) mq from public.inventory_lots l

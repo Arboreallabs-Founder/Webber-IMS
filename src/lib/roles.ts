@@ -130,10 +130,29 @@ export function canDeletePurchaseOrders(
   role: Role | undefined | null,
   po?: { status: string; revision_no: number; superseded_by: string | null } | null,
 ) {
-  if (!role || !po) return false;
-  if (role === "admin" || role === "founder") return true;
-  if (role === "team_lead") return po.status === "draft" && po.revision_no === 0 && po.superseded_by === null;
-  return false;
+  return poDeleteMode(role, po) !== null;
+}
+
+/**
+ * A8 (migration 0124): deleting is soft and keeps an audit trail. Admin /
+ * Founder delete directly; a Team Lead requests it (draft, unsigned or sent),
+ * and an Admin / Founder approves. Either way, only while no goods have been
+ * received against any version of the PO — `delete_po` checks that.
+ * Mirrors `delete_po` exactly (the real backstop).
+ */
+export function poDeleteMode(
+  role: Role | undefined | null,
+  po?: { status: string } | null,
+): "delete" | "request" | null {
+  if (!role || !po) return null;
+  if (role === "admin" || role === "founder") return "delete";
+  if (role === "team_lead" && ["draft", "pending_signature", "sent"].includes(po.status)) return "request";
+  return null;
+}
+
+/** Approving / rejecting a Team Lead's PO deletion request. */
+export function canDecidePoDelete(role: Role | undefined | null) {
+  return role === "admin" || role === "founder";
 }
 
 /**

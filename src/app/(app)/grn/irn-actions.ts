@@ -3,6 +3,7 @@
 import { revalidatePath } from "next/cache";
 import { createClient } from "@/lib/supabase/server";
 import { getProfile } from "@/lib/auth";
+import { mpnRequiredError } from "@/lib/server/mpn-rules";
 
 export type ActionResult = { ok?: true; error?: string; id?: string; irn_no?: string; status?: string };
 
@@ -43,6 +44,10 @@ export async function submitIrn(fd: FormData): Promise<ActionResult> {
   // MPN and never actually submitting never leaves it saved on its own.
   let mpn_id = String(fd.get("mpn_id") ?? "") || null;
   const newMpnText = String(fd.get("new_mpn_text") ?? "").trim();
+  // A6: checked here for the inspection path (the GRN line made on approval
+  // is let through by the database, since this is where the rule applies).
+  const mpnError = await mpnRequiredError(supabase, p.id, component_id, !!mpn_id || !!newMpnText);
+  if (mpnError) return { error: mpnError };
   if (newMpnText) {
     const { data: newMpn, error: mpnErr } = await supabase
       .from("component_mpns")

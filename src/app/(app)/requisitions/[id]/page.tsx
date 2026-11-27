@@ -10,7 +10,7 @@ import { MobileRowCard } from "@/components/ui/mobile-row-card";
 import { formatDate, formatNumber } from "@/lib/utils";
 import { RequisitionEditor } from "./requisition-editor";
 import { ScanConsume } from "./scan-consume";
-import { readAll } from "@/lib/server/read-all";
+import { readAll, readAllIn } from "@/lib/server/read-all";
 
 export default async function RequisitionDetailPage({ params }: { params: Promise<{ id: string }> }) {
   const { id } = await params;
@@ -48,12 +48,56 @@ export default async function RequisitionDetailPage({ params }: { params: Promis
     consumedQtyByComponent.set(m.component_id, (consumedQtyByComponent.get(m.component_id) ?? 0) + qty);
   }
 
+  // A2: the MPNs each requested part has in stock this requisition can use —
+  // open stock plus whatever is reserved for its project.
+  const reqComponentIds = [...new Set((lines ?? []).map((l) => l.component_id).filter(Boolean))] as string[];
+  const { data: stockLots } = reqComponentIds.length
+    ? await supabase.from("inventory_lots").select("id, component_id, qty_on_hand, status, project_id, jw_stage")
+        .in("component_id", reqComponentIds).gt("qty_on_hand", 0)
+    : { data: [] };
+  const usableLots = (stockLots ?? []).filter((l) => l.jw_stage !== "raw" &&
+    ((!l.project_id && l.status === "open") || (req.project_id && l.project_id === req.project_id)));
+  const stockMpns = await readAllIn(usableLots.map((l) => l.id), (chunk, f, t) =>
+    supabase.from("inventory_lot_mpns").select("lot_id, mpn_id, qty, component_mpns(mpn)").in("lot_id", chunk).gt("qty", 0).order("id").range(f, t));
+  const lotComp = new Map(usableLots.map((l) => [l.id, l.component_id]));
+  const lotQty = new Map(usableLots.map((l) => [l.id, Number(l.qty_on_hand)]));
+  const mpnStock = new Map<string, Map<string, { mpn: string; qty: number }>>();
+  for (const r of stockMpns ?? []) {
+    const c = lotComp.get(r.lot_id);
+    if (!c) continue;
+    const m = r.component_mpns as unknown as { mpn: string } | { mpn: string }[] | null;
+    const byMpn = mpnStock.get(c) ?? mpnStock.set(c, new Map()).get(c)!;
+    const e = byMpn.get(r.mpn_id) ?? { mpn: (Array.isArray(m) ? m[0]?.mpn : m?.mpn) ?? "—", qty: 0 };
+    e.qty += Math.min(Number(r.qty ?? 0), lotQty.get(r.lot_id) ?? 0);
+    byMpn.set(r.mpn_id, e);
+  }
+  // Names of MPNs already picked on a line, even if none are in stock now.
+  const pickedIds = [...new Set((lines ?? []).map((l) => l.mpn_id).filter(Boolean))] as string[];
+  const { data: pickedMpns } = pickedIds.length
+    ? await supabase.from("component_mpns").select("id, mpn").in("id", pickedIds)
+    : { data: [] };
+  const pickedName = new Map((pickedMpns ?? []).map((m) => [m.id, m.mpn]));
+
   const lineRows = (lines ?? []).map((l) => ({
     id: l.id,
     component_label: l.component_id ? compLabel.get(l.component_id) ?? "—" : "—",
     qty: l.qty,
     consumed: l.component_id ? consumedQtyByComponent.get(l.component_id) ?? 0 : 0,
+    mpn_id: l.mpn_id,
+    mpn_label: l.mpn_id ? pickedName.get(l.mpn_id) ?? null : null,
+    mpn_options: l.component_id
+      ? [...(mpnStock.get(l.component_id) ?? new Map()).entries()]
+          .filter(([, v]) => v.qty > 0)
+          .map(([id, v]) => ({ id, label: `${v.mpn} (${formatNumber(v.qty)} in stock)` }))
+      : [],
   }));
+
+  // When every line for a part names an MPN, scanning must take one of those.
+  const requiredMpnsByComponent: Record<string, string[]> = {};
+  for (const c of reqComponentIds) {
+    const forC = (lines ?? []).filter((l) => l.component_id === c);
+    if (forC.length > 0 && forC.every((l) => l.mpn_id)) requiredMpnsByComponent[c] = [...new Set(forC.map((l) => l.mpn_id as string))];
+  }
 
   // How much of each requested component is still outstanding on this
   // requisition — drives the auto-filled, locked "Qty to consume" in
@@ -136,6 +180,7 @@ export default async function RequisitionDetailPage({ params }: { params: Promis
             projectNo={project?.data?.project_no ?? null}
             requireReason={!req.project_id}
             requiredByComponent={remainingByComponent}
+            requiredMpnsByComponent={requiredMpnsByComponent}
           />
         </>
       )}

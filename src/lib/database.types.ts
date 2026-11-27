@@ -124,6 +124,7 @@ export type Database = {
       }
       bom_lines: {
         Row: {
+          mpn_id: string | null
           bom_id: string
           component_id: string | null
           created_at: string
@@ -137,6 +138,7 @@ export type Database = {
           updated_at: string | null
         }
         Insert: {
+          mpn_id?: string | null
           bom_id: string
           component_id?: string | null
           created_at?: string
@@ -150,6 +152,7 @@ export type Database = {
           updated_at?: string | null
         }
         Update: {
+          mpn_id?: string | null
           bom_id?: string
           component_id?: string | null
           created_at?: string
@@ -3075,6 +3078,7 @@ export type Database = {
       }
       profiles: {
         Row: {
+          can_inward_without_mpn: boolean
           created_at: string
           created_by: string | null
           full_name: string | null
@@ -3085,6 +3089,7 @@ export type Database = {
           updated_at: string | null
         }
         Insert: {
+          can_inward_without_mpn?: boolean
           created_at?: string
           created_by?: string | null
           full_name?: string | null
@@ -3095,6 +3100,7 @@ export type Database = {
           updated_at?: string | null
         }
         Update: {
+          can_inward_without_mpn?: boolean
           created_at?: string
           created_by?: string | null
           full_name?: string | null
@@ -3421,6 +3427,12 @@ export type Database = {
       }
       purchase_orders: {
         Row: {
+          deleted_at: string | null
+          deleted_by: string | null
+          delete_reason: string | null
+          delete_requested_at: string | null
+          delete_requested_by: string | null
+          delete_request_reason: string | null
           created_at: string
           created_by: string | null
           delivery_address: string | null
@@ -3444,6 +3456,12 @@ export type Database = {
           vendor_id: string | null
         }
         Insert: {
+          deleted_at?: string | null
+          deleted_by?: string | null
+          delete_reason?: string | null
+          delete_requested_at?: string | null
+          delete_requested_by?: string | null
+          delete_request_reason?: string | null
           created_at?: string
           created_by?: string | null
           delivery_address?: string | null
@@ -3467,6 +3485,12 @@ export type Database = {
           vendor_id?: string | null
         }
         Update: {
+          deleted_at?: string | null
+          deleted_by?: string | null
+          delete_reason?: string | null
+          delete_requested_at?: string | null
+          delete_requested_by?: string | null
+          delete_request_reason?: string | null
           created_at?: string
           created_by?: string | null
           delivery_address?: string | null
@@ -3595,6 +3619,7 @@ export type Database = {
       }
       requisition_lines: {
         Row: {
+          mpn_id: string | null
           bom_line_id: string | null
           component_id: string | null
           created_at: string
@@ -3606,6 +3631,7 @@ export type Database = {
           updated_at: string | null
         }
         Insert: {
+          mpn_id?: string | null
           bom_line_id?: string | null
           component_id?: string | null
           created_at?: string
@@ -3617,6 +3643,7 @@ export type Database = {
           updated_at?: string | null
         }
         Update: {
+          mpn_id?: string | null
           bom_line_id?: string | null
           component_id?: string | null
           created_at?: string
@@ -5978,6 +6005,7 @@ export type Database = {
           is_active: boolean
           is_factory_admin: boolean
           role: Database["public"]["Enums"]["role"]
+          can_inward_without_mpn: boolean
         }[]
       }
       approve_irn: {
@@ -6040,6 +6068,7 @@ export type Database = {
           p_project_id: string
           p_qty: number
           p_requisition_id?: string
+          p_mpn_id?: string
         }
         Returns: Json
       }
@@ -6205,6 +6234,23 @@ export type Database = {
       decide_grn_mpn: {
         Args: { p_approve: boolean; p_line_id: string; p_reason?: string }
         Returns: Json
+      }
+      delete_po: { Args: { p_po_id: string; p_reason: string }; Returns: Json }
+      decide_po_delete: {
+        Args: { p_approve: boolean; p_po_id: string; p_reason?: string }
+        Returns: Json
+      }
+      deleted_purchase_orders: {
+        Args: never
+        Returns: {
+          id: string
+          po_no: string
+          vendor_name: string | null
+          deleted_at: string
+          deleted_by_name: string | null
+          delete_reason: string | null
+          requested_by_name: string | null
+        }[]
       }
       sign_grn: {
         Args: { p_actor: string; p_grn_id: string; p_signature_id: string }

@@ -2,7 +2,7 @@ import Link from "next/link";
 import { createClient } from "@/lib/supabase/server";
 import { getProfile, canSeeFinancials, canWriteMasters, canDownloadReports } from "@/lib/auth";
 import { getVendors, getComponentsFull } from "@/lib/masters-data";
-import { canApprovePoLine } from "@/lib/roles";
+import { canApprovePoLine, canDecidePoDelete } from "@/lib/roles";
 import { PageHeader } from "@/components/page-header";
 import { Table, TableHeader, TableBody, TableRow, TableHead, TableCell } from "@/components/ui/table";
 import { Badge } from "@/components/ui/badge";
@@ -77,11 +77,18 @@ export async function PoListPage({ scope, tab }: { scope: PoScope; tab: string }
     .filter((p) => signingStates.get(p.id)?.canSignNow)
     .sort((a, b) => (a.created_at ?? "").localeCompare(b.created_at ?? ""));
 
+  // A8: deletion requests waiting for Admin / Founder, and the deleted-PO audit list.
+  const canDecideDelete = canDecidePoDelete(profile?.role);
+  const deleteRequests = canDecideDelete
+    ? ((await supabase.from("purchase_orders").select("id, po_no, delete_requested_at, delete_request_reason").not("delete_requested_at", "is", null))
+        .data ?? []).filter((p) => inScope(p.id))
+    : [];
   const TABS = [
     { key: "all", label: "All POs" },
     { key: "signatures", label: `Needs my signature${needsMySignature.length ? ` (${needsMySignature.length})` : ""}` },
     { key: "approvals", label: `Approvals${approvalsCount ? ` (${approvalsCount})` : ""}` },
-  ] as const;
+    ...(canDecideDelete ? [{ key: "deleted", label: `Deleted${deleteRequests.length ? ` (${deleteRequests.length} requested)` : ""}` }] : []),
+  ];
 
   return (
     <div>
@@ -110,13 +117,76 @@ export async function PoListPage({ scope, tab }: { scope: PoScope; tab: string }
         ))}
       </div>
 
-      {tab === "signatures" ? (
+      {tab === "deleted" && canDecideDelete ? (
+        <DeletedPosTab requests={deleteRequests} basePath={basePath} />
+      ) : tab === "signatures" ? (
         <NeedsMySignatureTab rows={needsMySignature} vendors={vendorsAll} mySignatures={mySignatures ?? []} basePath={basePath} />
       ) : tab === "approvals" ? (
         <ApprovalsTab canApprove={canApprove} mySignatures={mySignatures ?? []} inScope={inScope} basePath={basePath} />
       ) : (
         <AllPosTab finance={finance} canDownload={canDownloadReports(profile?.role)} vendors={vendorsAll} inScope={inScope} consumables={consumables} basePath={basePath} />
       )}
+    </div>
+  );
+}
+
+/** A8: open deletion requests, then every deleted PO (kept for the audit trail). */
+async function DeletedPosTab({
+  requests, basePath,
+}: {
+  requests: { id: string; po_no: string; delete_requested_at: string | null; delete_request_reason: string | null }[];
+  basePath: string;
+}) {
+  const supabase = await createClient();
+  const { data } = await supabase.rpc("deleted_purchase_orders");
+  const deleted = (data ?? []) as {
+    id: string; po_no: string; vendor_name: string | null; deleted_at: string;
+    deleted_by_name: string | null; delete_reason: string | null; requested_by_name: string | null;
+  }[];
+  return (
+    <div className="space-y-6">
+      <section>
+        <h2 className="mb-2 text-sm font-semibold uppercase tracking-wide text-muted-foreground">Deletion requests</h2>
+        {requests.length === 0 ? (
+          <p className="text-sm text-muted-foreground">None waiting.</p>
+        ) : (
+          <ul className="space-y-1 text-sm">
+            {requests.map((r) => (
+              <li key={r.id}>
+                <Link href={`${basePath}/${r.id}`} className="font-medium text-primary hover:underline">{r.po_no}</Link>
+                <span className="text-muted-foreground"> — {r.delete_request_reason ?? "no reason"} · open it to approve or reject</span>
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+      <section>
+        <h2 className="mb-2 text-sm font-semibold uppercase tracking-wide text-muted-foreground">Deleted POs</h2>
+        {deleted.length === 0 ? (
+          <p className="text-sm text-muted-foreground">No POs have been deleted.</p>
+        ) : (
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead>PO</TableHead><TableHead>Vendor</TableHead><TableHead>Deleted</TableHead>
+                <TableHead>By</TableHead><TableHead>Requested by</TableHead><TableHead>Reason</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {deleted.map((d) => (
+                <TableRow key={d.id}>
+                  <TableCell className="font-medium">{d.po_no}</TableCell>
+                  <TableCell>{d.vendor_name ?? "—"}</TableCell>
+                  <TableCell className="text-muted-foreground">{formatDate(d.deleted_at)}</TableCell>
+                  <TableCell>{d.deleted_by_name ?? "—"}</TableCell>
+                  <TableCell className="text-muted-foreground">{d.requested_by_name ?? "—"}</TableCell>
+                  <TableCell className="text-muted-foreground">{d.delete_reason ?? "—"}</TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        )}
+      </section>
     </div>
   );
 }

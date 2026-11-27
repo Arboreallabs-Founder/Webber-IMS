@@ -21,6 +21,7 @@ import { PhaseBanner } from "./phase-banner";
 import { HashTabs } from "@/components/hash-tabs";
 import { SitePurchaseForm } from "./site-purchase-form";
 import { FinishedGoodsForm } from "./finished-goods-form";
+import { readAllIn } from "@/lib/server/read-all";
 import {
   addLineItem,
   removeLineItem,
@@ -36,6 +37,7 @@ import {
   cancelDispatch,
   addManualBomLine,
   removeBomLine,
+  importBomLines,
   updateProjectStatus,
   blockStockForBom,
   replaceShortfallWithAlternative,
@@ -211,7 +213,7 @@ export default async function ProjectDetailPage({ params }: { params: Promise<{ 
   const bomPeopleIds = [bom?.approved_by, bom?.submitted_by].filter((v): v is string => !!v);
   const [{ data: rawBomLines }, { data: myJwLines }, { data: bomPeople }] = await Promise.all([
     bom
-      ? supabase.from("bom_lines").select("id, component_id, required_qty, source, note").eq("bom_id", bom.id).order("source")
+      ? supabase.from("bom_lines").select("id, component_id, required_qty, source, note, mpn_id").eq("bom_id", bom.id).order("source")
       : Promise.resolve({ data: null }),
     myJwOrderIds.length
       ? supabase.from("job_work_lines").select("jw_order_id, component_id, qty_sent, qty_returned").in("jw_order_id", myJwOrderIds)
@@ -222,7 +224,14 @@ export default async function ProjectDetailPage({ params }: { params: Promise<{ 
   ]);
   const personName = new Map((bomPeople ?? []).map((u) => [u.id, u.full_name ?? "—"]));
 
-  let bomLines: { id: string; component_id: string | null; component_label: string; required_qty: number; source: string; note: string | null }[] = [];
+  // A5: the MPN a BOM line names (set by an Excel import).
+  const bomMpnIds = [...new Set((rawBomLines ?? []).map((l) => l.mpn_id).filter(Boolean))] as string[];
+  const { data: bomMpns } = bomMpnIds.length
+    ? await supabase.from("component_mpns").select("id, mpn").in("id", bomMpnIds)
+    : { data: [] };
+  const bomMpnName = new Map((bomMpns ?? []).map((m) => [m.id, m.mpn]));
+
+  let bomLines: { id: string; component_id: string | null; component_label: string; required_qty: number; source: string; note: string | null; mpn_label?: string | null }[] = [];
   const plannedByComponent = new Map<string, number>();
   if (bom && rawBomLines) {
     bomLines = rawBomLines.map((l) => ({
@@ -232,6 +241,7 @@ export default async function ProjectDetailPage({ params }: { params: Promise<{ 
       required_qty: l.required_qty,
       source: l.source,
       note: l.note,
+      mpn_label: l.mpn_id ? bomMpnName.get(l.mpn_id) ?? null : null,
     }));
     for (const l of rawBomLines) {
       if (!l.component_id) continue;
@@ -283,7 +293,7 @@ export default async function ProjectDetailPage({ params }: { params: Promise<{ 
     plannedComponentIds.length
       ? supabase
           .from("inventory_lots")
-          .select("component_id, qty_on_hand, status, project_id, jw_stage")
+          .select("id, component_id, qty_on_hand, status, project_id, jw_stage")
           .in("component_id", plannedComponentIds)
           .neq("status", "consumed")
           .gt("qty_on_hand", 0)
@@ -304,6 +314,27 @@ export default async function ProjectDetailPage({ params }: { params: Promise<{ 
     p.id,
     projectLabel({ project_no: p.project_no, customer_name: p.customer_id ? otherCustName.get(p.customer_id) ?? null : null }),
   ]));
+
+  // A2: this project's usable stock (its own reservation + open stock) split by
+  // MPN, so the stock check shows which manufacturer's parts are on hand.
+  const usableStatusLots = (statusLots ?? []).filter((l) =>
+    (l.status === "issued" && l.project_id === id) || (l.status === "open" && (l.project_id === null || l.project_id === id)));
+  const statusLotMpns = await readAllIn(usableStatusLots.map((l) => l.id), (chunk, f, t) =>
+    supabase.from("inventory_lot_mpns").select("lot_id, qty, component_mpns(mpn)").in("lot_id", chunk).gt("qty", 0).order("id").range(f, t));
+  const statusLotComp = new Map(usableStatusLots.map((l) => [l.id, l.component_id]));
+  const statusLotQty = new Map(usableStatusLots.map((l) => [l.id, Number(l.qty_on_hand ?? 0)]));
+  const mpnSplit = new Map<string, Map<string, number>>();
+  const mpnCovered = new Map<string, number>();
+  for (const r of statusLotMpns ?? []) {
+    const c = statusLotComp.get(r.lot_id);
+    if (!c) continue;
+    const m = r.component_mpns as unknown as { mpn: string } | { mpn: string }[] | null;
+    const label = (Array.isArray(m) ? m[0]?.mpn : m?.mpn) ?? "—";
+    const q = Math.min(Number(r.qty ?? 0), statusLotQty.get(r.lot_id) ?? 0);
+    const byMpn = mpnSplit.get(c) ?? mpnSplit.set(c, new Map()).get(c)!;
+    byMpn.set(label, (byMpn.get(label) ?? 0) + q);
+    mpnCovered.set(c, (mpnCovered.get(c) ?? 0) + q);
+  }
 
   const compByIdForStatus = new Map((components ?? []).map((c) => [c.id, c]));
   const stockStatusRows: StockStatusRow[] = plannedComponentIds
@@ -356,6 +387,12 @@ export default async function ProjectDetailPage({ params }: { params: Promise<{ 
         open_available: openAvailable,
         elsewhere,
         status,
+        mpns: (() => {
+          const split = [...(mpnSplit.get(cid) ?? new Map<string, number>()).entries()].map(([mpn, qty]) => ({ mpn, qty }));
+          const unspecified = blockedMine + openAvailable - (mpnCovered.get(cid) ?? 0);
+          if (unspecified > 1e-6 && split.length > 0) split.push({ mpn: "MPN: unspecified", qty: unspecified });
+          return split.sort((a, b) => b.qty - a.qty);
+        })(),
       };
     })
     .sort((a, b) => a.component_label.localeCompare(b.component_label));
@@ -617,6 +654,7 @@ export default async function ProjectDetailPage({ params }: { params: Promise<{ 
                 sendBackAction={sendBackBom}
                 addManualAction={addManualBomLine}
                 removeLineAction={removeBomLine}
+                importAction={importBomLines}
               />
             ),
           },

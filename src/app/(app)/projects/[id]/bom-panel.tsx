@@ -9,7 +9,8 @@ import { Combobox } from "@/components/ui/combobox";
 import { Badge } from "@/components/ui/badge";
 import { Table, TableHeader, TableBody, TableRow, TableHead, TableCell } from "@/components/ui/table";
 import { formatNumber, APP_TIME_ZONE } from "@/lib/utils";
-import type { ActionResult } from "./actions";
+import type { ActionResult, BomImportResult } from "./actions";
+import { BomImport } from "./bom-import";
 
 type Bom = {
   id: string;
@@ -20,7 +21,7 @@ type Bom = {
   submitted_by_name: string | null;
   review_note: string | null;
 } | null;
-type BomLine = { id: string; component_id?: string | null; component_label: string; required_qty: number; source: string; note: string | null };
+type BomLine = { id: string; component_id?: string | null; component_label: string; required_qty: number; source: string; note: string | null; mpn_label?: string | null };
 /**
  * A line added on screen whose save hasn't shown up in `lines` yet.
  * `baseline` = how many matching lines (same component and qty) the server
@@ -53,6 +54,7 @@ export function BomPanel({
   sendBackAction,
   addManualAction,
   removeLineAction,
+  importAction,
 }: {
   projectId: string;
   bom: Bom;
@@ -78,6 +80,8 @@ export function BomPanel({
   sendBackAction: Act;
   addManualAction: Act;
   removeLineAction: Act;
+  /** A5: add lines from an Excel sheet (draft BOMs only). */
+  importAction?: (fd: FormData) => Promise<BomImportResult>;
 }) {
   const router = useRouter();
   const [msg, setMsg] = React.useState<string | null>(null);
@@ -323,6 +327,9 @@ export function BomPanel({
 
       {bom && (
         <>
+          {canWrite && draft && importAction && (
+            <BomImport projectId={projectId} bomId={bom.id} importAction={importAction} disabled={busy || saving} />
+          )}
           {canWrite && draft && (
             <form key={formKey} onSubmit={onAddManual} className="flex flex-wrap items-end gap-2 rounded-lg border border-border bg-muted/30 p-3">
               <div className="flex-1 min-w-[220px]">
@@ -364,7 +371,10 @@ export function BomPanel({
               ) : (
                 lines.map((l) => (
                   <TableRow key={l.id}>
-                    <TableCell className="font-medium">{l.component_label}</TableCell>
+                    <TableCell className="font-medium">
+                      {l.component_label}
+                      {l.mpn_label && <span className="block text-xs font-normal text-muted-foreground">MPN {l.mpn_label}</span>}
+                    </TableCell>
                     <TableCell>{formatNumber(l.required_qty)}</TableCell>
                     <TableCell>
                       <Badge variant={l.source === "manual" ? "warning" : "secondary"}>{l.source}</Badge>

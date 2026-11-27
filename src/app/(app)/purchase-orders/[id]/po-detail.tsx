@@ -3,7 +3,7 @@ import { notFound, redirect } from "next/navigation";
 import { ArrowLeft } from "lucide-react";
 import { createClient } from "@/lib/supabase/server";
 import { getProfile, canSeeFinancials, canWriteMasters, canManageUsers } from "@/lib/auth";
-import { canDeletePurchaseOrders } from "@/lib/roles";
+import { poDeleteMode, canDecidePoDelete } from "@/lib/roles";
 import { getVendors, getComponents, getCustomers } from "@/lib/masters-data";
 import { getSigningState } from "@/lib/signatures";
 import { PageHeader } from "@/components/page-header";
@@ -11,7 +11,7 @@ import { Badge } from "@/components/ui/badge";
 import { Card, CardContent } from "@/components/ui/card";
 import { DocumentSignButton } from "@/components/document-sign-button";
 import { PoEditor } from "./po-editor";
-import { DeletePoButton } from "./delete-po-button";
+import { DeletePoButton, PoDeleteRequestBanner } from "./delete-po-button";
 import { signPo, backfillPoSignature } from "../actions";
 import { PrintPoButton } from "./print-po-button";
 import { projectLabel } from "@/lib/utils";
@@ -41,7 +41,12 @@ export async function PoDetail({ id, scope }: { id: string; scope: "normal" | "c
   // fork a revision, gated by the same price-approval mechanism) — only
   // cancelled/superseded is permanently read-only.
   const canWrite = canWriteMasters(profile?.role) && ["draft", "sent", "partial", "completed"].includes(po.status);
-  const canDelete = canDeletePurchaseOrders(profile?.role, po);
+  // A8: Admin / Founder delete; a Team Lead requests (only while no request is open).
+  const deleteMode = poDeleteMode(profile?.role, po);
+  const canDelete = !!deleteMode && !(deleteMode === "request" && po.delete_requested_at);
+  const { data: requester } = po.delete_requested_by
+    ? await supabase.from("profiles").select("full_name").eq("id", po.delete_requested_by).maybeSingle()
+    : { data: null };
 
   let currentRevisionId: string | null = null;
   if (po.superseded_by) {
@@ -179,7 +184,9 @@ export async function PoDetail({ id, scope }: { id: string; scope: "normal" | "c
                 }
               />
             )}
-            {canDelete && <DeletePoButton poId={id} poNo={po.po_no} isRevisioned={po.revision_no > 0 || po.superseded_by !== null} />}
+            {canDelete && deleteMode && (
+              <DeletePoButton poId={id} poNo={po.po_no} isRevisioned={po.revision_no > 0 || po.superseded_by !== null} mode={deleteMode} />
+            )}
           </div>
         }
       />
@@ -188,6 +195,15 @@ export async function PoDetail({ id, scope }: { id: string; scope: "normal" | "c
         <p className="mb-4 text-sm text-muted-foreground">
           Awaiting signature from {signingState.nextSignerName ?? "the next signer"} before this PO can be sent.
         </p>
+      )}
+
+      {po.delete_requested_at && (
+        <PoDeleteRequestBanner
+          poId={id}
+          requestedBy={requester?.full_name ?? null}
+          reason={po.delete_request_reason}
+          canDecide={canDecidePoDelete(profile?.role)}
+        />
       )}
 
       {po.superseded_by && (

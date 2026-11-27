@@ -462,6 +462,86 @@ export async function addManualBomLine(fd: FormData): Promise<ActionResult> {
   return { ok: true };
 }
 
+export type BomImportRow = { row: number; part_code: string; mpn: string; qty: unknown; note?: string };
+export type BomImportResult = ActionResult & {
+  /** Rows that can't be imported, with the sheet row number and why. */
+  rowErrors?: { row: number; reason: string }[];
+  valid?: number;
+  imported?: number;
+};
+
+/**
+ * A5: add BOM lines from an Excel sheet (Webber part code, MPN, quantity,
+ * optional note). Every row is checked against the masters — an unknown part
+ * code or an MPN that isn't that part's is refused, never created. Nothing is
+ * saved while any row has an error, unless the user confirms importing just
+ * the valid rows (`skip_invalid`). All lines go in with one insert, so a save
+ * is all-or-nothing. Draft BOMs only; approving it afterwards regenerates the
+ * shortfall as usual.
+ */
+export async function importBomLines(fd: FormData): Promise<BomImportResult> {
+  const p = await planner();
+  if (!p) return { error: "Not authorized." };
+  const bom_id = String(fd.get("bom_id") ?? "");
+  const project_id = String(fd.get("project_id") ?? "");
+  const skipInvalid = String(fd.get("skip_invalid") ?? "") === "1";
+  let rows: BomImportRow[];
+  try {
+    rows = JSON.parse(String(fd.get("rows") ?? "[]"));
+  } catch {
+    return { error: "Couldn't read the file's rows." };
+  }
+  if (!Array.isArray(rows) || rows.length === 0) return { error: "The sheet has no rows to import." };
+  if (rows.length > 2000) return { error: "That's more than 2,000 rows — split the file." };
+
+  const supabase = await createClient();
+  const locked = await draftBomOrError(supabase, bom_id);
+  if (locked) return { error: locked };
+
+  const codes = [...new Set(rows.map((r) => String(r.part_code ?? "").trim().toUpperCase()).filter(Boolean))];
+  const mpnTexts = [...new Set(rows.map((r) => String(r.mpn ?? "").trim()).filter(Boolean))];
+  const [comps, mpns] = await Promise.all([
+    readAll((f, t) => supabase.from("components").select("id, component_no").order("id").range(f, t)),
+    mpnTexts.length
+      ? readAll((f, t) => supabase.from("component_mpns").select("id, component_id, mpn, status").order("id").range(f, t))
+      : Promise.resolve([] as { id: string; component_id: string; mpn: string; status: string }[]),
+  ]);
+  const compByCode = new Map(comps.filter((c) => codes.includes(c.component_no.trim().toUpperCase())).map((c) => [c.component_no.trim().toUpperCase(), c.id]));
+  const mpnByText = new Map(mpns.map((m) => [m.mpn.trim().toUpperCase(), m]));
+
+  const rowErrors: { row: number; reason: string }[] = [];
+  const lines: { bom_id: string; component_id: string; mpn_id: string | null; required_qty: number; source: "manual"; note: string; created_by: string }[] = [];
+  for (const r of rows) {
+    const code = String(r.part_code ?? "").trim();
+    const mpnText = String(r.mpn ?? "").trim();
+    const qty = Number(String(r.qty ?? "").replace(/,/g, ""));
+    if (!code) { rowErrors.push({ row: r.row, reason: "Webber part code is empty." }); continue; }
+    const componentId = compByCode.get(code.toUpperCase());
+    if (!componentId) { rowErrors.push({ row: r.row, reason: `Component "${code}" not found — please create the component first.` }); continue; }
+    let mpnId: string | null = null;
+    if (mpnText) {
+      const m = mpnByText.get(mpnText.toUpperCase());
+      if (!m) { rowErrors.push({ row: r.row, reason: `MPN "${mpnText}" not found — add it to ${code} in Masters → Components first.` }); continue; }
+      if (m.component_id !== componentId) { rowErrors.push({ row: r.row, reason: `MPN "${mpnText}" belongs to another part code, not ${code}.` }); continue; }
+      if (m.status === "pending") { rowErrors.push({ row: r.row, reason: `MPN "${mpnText}" is still waiting for approval.` }); continue; }
+      mpnId = m.id;
+    }
+    if (!Number.isFinite(qty) || qty <= 0) { rowErrors.push({ row: r.row, reason: "Quantity must be a number above 0." }); continue; }
+    lines.push({
+      bom_id, component_id: componentId, mpn_id: mpnId, required_qty: qty, source: "manual",
+      note: String(r.note ?? "").trim() || "Imported from Excel", created_by: p.id,
+    });
+  }
+
+  if (rowErrors.length > 0 && !skipInvalid) return { ok: true, rowErrors, valid: lines.length, imported: 0 };
+  if (lines.length === 0) return { error: "No valid rows to import.", rowErrors };
+
+  const { error } = await supabase.from("bom_lines").insert(lines);
+  if (error) return { error: error.message };
+  revalidate(project_id);
+  return { ok: true, imported: lines.length, rowErrors, valid: lines.length };
+}
+
 export async function removeBomLine(fd: FormData): Promise<ActionResult> {
   const p = await planner();
   if (!p) return { error: "Not authorized." };

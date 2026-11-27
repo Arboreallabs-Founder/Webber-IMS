@@ -4,6 +4,7 @@ import { revalidatePath } from "next/cache";
 import { createClient } from "@/lib/supabase/server";
 import { getProfile } from "@/lib/auth";
 import { formatNumber } from "@/lib/utils";
+import { mpnRequiredError } from "@/lib/server/mpn-rules";
 
 export type ActionResult = { ok?: true; error?: string; id?: string; status?: string };
 
@@ -125,6 +126,10 @@ export async function addGrnLine(fd: FormData): Promise<ActionResult> {
   // and never actually adding the line never leaves it saved on its own.
   let mpn_id = String(fd.get("mpn_id") ?? "") || null;
   const newMpnText = String(fd.get("new_mpn_text") ?? "").trim();
+  // A6: an MPN is required unless this user may inward without one (or the
+  // part is a consumable). The database enforces the same rule (0122).
+  const mpnError = await mpnRequiredError(supabase, p.id, component_id, !!mpn_id || !!newMpnText);
+  if (mpnError) return { error: mpnError };
   if (newMpnText) {
     const { data: newMpn, error: mpnErr } = await supabase
       .from("component_mpns")

@@ -1,8 +1,11 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
-import { ArrowLeft } from "lucide-react";
+import { ArrowLeft, Printer } from "lucide-react";
 import { createClient } from "@/lib/supabase/server";
 import { getProfile, canSeeFinancials } from "@/lib/auth";
+import { canDownloadReports } from "@/lib/roles";
+import { movementMpnLabels } from "@/lib/server/movement-mpns";
+import { DownloadExcelButton } from "@/components/download-excel-button";
 import { getCustomers } from "@/lib/masters-data";
 import { PageHeader } from "@/components/page-header";
 import { Card, CardContent } from "@/components/ui/card";
@@ -74,6 +77,10 @@ export default async function LotDetailPage({ params }: { params: Promise<{ id: 
     return (Array.isArray(mpnRow) ? mpnRow[0]?.mpn : mpnRow?.mpn) ?? "—";
   };
   const mpnBreakdown = (mpnRows ?? []).map((r) => ({ label: mpnLabel(r), qty: Number(r.qty ?? 0) }));
+  // A6: stock received without an MPN (or a stock-take gain on a mixed box)
+  // is shown as such rather than silently left out.
+  const unspecifiedQty = Math.max(Number(lot.qty_on_hand ?? 0) - mpnBreakdown.reduce((s, m) => s + m.qty, 0), 0);
+  if (unspecifiedQty > 1e-6) mpnBreakdown.push({ label: "MPN: unspecified", qty: unspecifiedQty });
 
   // A box: the MPNs reserved for projects inside it, summed over its slices.
   const liveSliceIds = (slices ?? []).filter((s) => Number(s.qty_on_hand ?? 0) > 0).map((s) => s.id);
@@ -110,6 +117,21 @@ export default async function LotDetailPage({ params }: { params: Promise<{ id: 
     ? await supabase.from("stock_movements").select("reference_id").eq("reference_type", "consumption_reversal").in("reference_id", issueMoveIds)
     : { data: [] };
   const reversedIds = new Set((reversals ?? []).map((r) => r.reference_id));
+  // A3: the MPN(s) each ledger entry moved.
+  const moveMpn = await movementMpnLabels(supabase, (moves ?? []).map((m) => m.id));
+  const canExport = canDownloadReports(profile?.role);
+  const ledgerExport = (moves ?? []).map((m) => [
+    formatDate(m.performed_at),
+    MOVE_LABEL[m.movement_type] ?? m.movement_type,
+    Number(m.qty),
+    moveMpn.get(m.id) ?? "",
+    m.project_id ? projNoText(m.project_id) : "",
+    m.reference_type ? (REF_LABEL[m.reference_type] ?? m.reference_type) : "",
+  ]);
+  function projNoText(pid: string) {
+    const p = (projects ?? []).find((x) => x.id === pid);
+    return p ? p.project_no : "";
+  }
 
   const custName = new Map(customers.map((c) => [c.id, c.name]));
   const projectsWithCustomer = (projects ?? []).map((p) => ({ ...p, customer_name: p.customer_id ? custName.get(p.customer_id) ?? null : null }));
@@ -270,7 +292,19 @@ export default async function LotDetailPage({ params }: { params: Promise<{ id: 
         <LotActions lotId={id} qtyOnHand={Number(lot.qty_on_hand ?? 0)} canManage={canManage} />
       </CardContent></Card>
 
-      <h2 className="mb-3 text-sm font-semibold uppercase tracking-wide text-muted-foreground">Ledger (immutable)</h2>
+      <div className="mb-3 flex items-center justify-between gap-2">
+        <h2 className="text-sm font-semibold uppercase tracking-wide text-muted-foreground">Ledger (immutable)</h2>
+        {canExport && (moves ?? []).length > 0 && (
+          <DownloadExcelButton
+            label="Export ledger"
+            filename={`ledger-${lot.lot_code}.xlsx`}
+            sheetName="Ledger"
+            headers={["When", "Movement", "Qty", "MPN", "Project", "Ref"]}
+            rows={ledgerExport}
+            colWidths={[14, 12, 10, 28, 18, 16]}
+          />
+        )}
+      </div>
       {(moves ?? []).length === 0 ? (
         <p className="py-6 text-center text-muted-foreground">No movements.</p>
       ) : (
@@ -282,8 +316,10 @@ export default async function LotDetailPage({ params }: { params: Promise<{ id: 
                   <TableHead>When</TableHead>
                   <TableHead>Movement</TableHead>
                   <TableHead>Qty</TableHead>
+                  <TableHead>MPN</TableHead>
                   <TableHead>Project</TableHead>
                   <TableHead>Ref</TableHead>
+                  <TableHead className="w-10" />
                   {isAdmin && <TableHead className="w-10" />}
                 </TableRow>
               </TableHeader>
@@ -295,11 +331,19 @@ export default async function LotDetailPage({ params }: { params: Promise<{ id: 
                       <TableCell className="text-muted-foreground">{formatDate(m.performed_at)}</TableCell>
                       <TableCell><Badge variant={m.movement_type === "issue" ? "warning" : "secondary"}>{MOVE_LABEL[m.movement_type] ?? m.movement_type}</Badge></TableCell>
                       <TableCell className={Number(m.qty) < 0 ? "text-red-600" : "text-green-700"}>{Number(m.qty) > 0 ? "+" : ""}{formatNumber(m.qty)}</TableCell>
+                      <TableCell className="text-xs text-muted-foreground">{moveMpn.get(m.id) ?? "—"}</TableCell>
                       <TableCell className="text-muted-foreground">{m.project_id ? projNo.get(m.project_id) ?? "—" : "—"}</TableCell>
                       <TableCell className="text-muted-foreground">
                         {m.reference_type === "requisition" && m.reference_id
                           ? <Link href={`/requisitions/${m.reference_id}`} className="text-primary hover:underline">requisition</Link>
                           : m.reference_type ? (REF_LABEL[m.reference_type] ?? m.reference_type) : "—"}
+                      </TableCell>
+                      <TableCell>
+                        {/* A7: a sticker for just this transaction's quantity (e.g. 1,000 cut from a 5,000 reel). */}
+                        <Link href={`/inventory/stickers?movement=${m.id}`} aria-label="Print label for this transaction" title="Print label for this transaction"
+                          className={buttonVariants({ variant: "ghost", size: "icon" })}>
+                          <Printer className="size-4" />
+                        </Link>
                       </TableCell>
                       {isAdmin && <TableCell>{reversible && <ReverseConsumptionButton movementId={m.id} />}</TableCell>}
                     </TableRow>
@@ -319,7 +363,9 @@ export default async function LotDetailPage({ params }: { params: Promise<{ id: 
                   badge={<Badge variant={m.movement_type === "issue" ? "warning" : "secondary"}>{m.reference_type ? (REF_LABEL[m.reference_type] ?? m.reference_type) : "—"}</Badge>}
                   fields={[
                     { label: "Qty", value: <span className={Number(m.qty) < 0 ? "text-red-600" : "text-green-700"}>{Number(m.qty) > 0 ? "+" : ""}{formatNumber(m.qty)}</span> },
+                    ...(moveMpn.has(m.id) ? [{ label: "MPN", value: moveMpn.get(m.id)! }] : []),
                     { label: "Project", value: m.project_id ? projNo.get(m.project_id) ?? "—" : "—" },
+                    { label: "Label", value: <Link href={`/inventory/stickers?movement=${m.id}`} className="text-primary hover:underline">Print label</Link> },
                     ...(isAdmin && reversible ? [{ label: "Action", value: <ReverseConsumptionButton movementId={m.id} /> }] : []),
                   ]}
                 />

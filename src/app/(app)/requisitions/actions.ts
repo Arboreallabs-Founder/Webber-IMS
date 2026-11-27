@@ -127,6 +127,21 @@ export async function raiseRequisitionInStock(fd: FormData): Promise<ActionResul
   return { ok: true, id: req.id };
 }
 
+/** A2: pick the MPN a requisition line asks for (blank = any MPN). */
+export async function setReqLineMpn(fd: FormData): Promise<ActionResult> {
+  const p = await profileWith(PROCURE);
+  if (!p) return { error: "Only Admin / Team Lead / Inventory Admin can change a requisition line." };
+  const requisition_id = String(fd.get("requisition_id"));
+  const supabase = await createClient();
+  const { error } = await supabase
+    .from("requisition_lines")
+    .update({ mpn_id: String(fd.get("mpn_id") ?? "") || null })
+    .eq("id", String(fd.get("id")));
+  if (error) return { error: error.message.includes("does not belong") ? "That MPN belongs to another part." : error.message };
+  revalidatePath(`/requisitions/${requisition_id}`);
+  return { ok: true };
+}
+
 export async function removeReqLine(fd: FormData): Promise<ActionResult> {
   const p = await profileWith(REQUEST);
   if (!p) return { error: "Not authorized." };

@@ -10,9 +10,28 @@ import { Badge } from "@/components/ui/badge";
 import { Table, TableHeader, TableBody, TableRow, TableHead, TableCell } from "@/components/ui/table";
 import { MobileRowCard } from "@/components/ui/mobile-row-card";
 import { formatNumber } from "@/lib/utils";
-import { removeReqLine, updateReqStatus, issueRequisition, type ActionResult } from "../actions";
+import { removeReqLine, updateReqStatus, issueRequisition, setReqLineMpn, type ActionResult } from "../actions";
 
-type Line = { id: string; component_label: string; qty: number; consumed?: number };
+type Line = {
+  id: string; component_label: string; qty: number; consumed?: number;
+  /** A2: the MPN this line asks for (null = any), and the MPNs in stock it can pick. */
+  mpn_id?: string | null; mpn_label?: string | null; mpn_options?: { id: string; label: string }[];
+};
+
+/** Any MPN, or one of those in stock — the current pick stays listed even if it ran out. */
+function MpnPicker({ line, disabled, onPick }: { line: Line; disabled: boolean; onPick: (id: string) => void }) {
+  const options = [...(line.mpn_options ?? [])];
+  if (line.mpn_id && !options.some((o) => o.id === line.mpn_id)) {
+    options.push({ id: line.mpn_id, label: `${line.mpn_label ?? "—"} (none in stock)` });
+  }
+  if (options.length === 0) return <span className="text-xs text-muted-foreground">Any (no MPN in stock)</span>;
+  return (
+    <Select value={line.mpn_id ?? ""} disabled={disabled} onChange={(e) => onPick(e.target.value)} className="h-8 max-w-[220px] text-xs">
+      <option value="">Any MPN</option>
+      {options.map((o) => <option key={o.id} value={o.id}>{o.label}</option>)}
+    </Select>
+  );
+}
 
 const EPS = 1e-6;
 function fulfillmentBadge(qty: number, consumed: number) {
@@ -52,6 +71,17 @@ export function RequisitionEditor({
   const router = useRouter();
   const [busy, setBusy] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
+
+  function pickMpn(lineId: string, mpnId: string) {
+    const fd = new FormData();
+    fd.set("id", lineId);
+    fd.set("requisition_id", requisitionId);
+    fd.set("mpn_id", mpnId);
+    run(setReqLineMpn, fd);
+  }
+  const mpnCell = (l: Line) =>
+    canProcure ? <MpnPicker line={l} disabled={busy} onPick={(id) => pickMpn(l.id, id)} />
+      : <span className="text-sm text-muted-foreground">{l.mpn_label ?? "Any"}</span>;
 
   async function run(action: (fd: FormData) => Promise<ActionResult>, fd: FormData, onOk?: () => void) {
     setBusy(true);
@@ -115,6 +145,7 @@ export function RequisitionEditor({
               <TableHeader>
                 <TableRow>
                   <TableHead>Component</TableHead>
+                  <TableHead>MPN</TableHead>
                   <TableHead>Qty requested</TableHead>
                   <TableHead>Consumed</TableHead>
                   {canRequest && <TableHead className="w-12" />}
@@ -124,6 +155,7 @@ export function RequisitionEditor({
                 {lines.map((l) => (
                   <TableRow key={l.id}>
                     <TableCell className="font-medium">{l.component_label}</TableCell>
+                    <TableCell>{mpnCell(l)}</TableCell>
                     <TableCell>{formatNumber(l.qty)}</TableCell>
                     <TableCell>{fulfillmentBadge(l.qty, l.consumed ?? 0) ?? <span className="text-muted-foreground">—</span>}</TableCell>
                     {canRequest && (
@@ -152,6 +184,7 @@ export function RequisitionEditor({
                 key={l.id}
                 title={l.component_label}
                 fields={[
+                  { label: "MPN", value: mpnCell(l) },
                   { label: "Qty requested", value: formatNumber(l.qty) },
                   { label: "Consumed", value: fulfillmentBadge(l.qty, l.consumed ?? 0) ?? "—" },
                 ]}

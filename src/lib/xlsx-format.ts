@@ -34,6 +34,16 @@ export function applyNumberFormats(
 
 export type SheetCell = string | number | null;
 
+/** Read the first sheet of an uploaded .xlsx/.xls/.csv as rows of cell text. */
+export async function readSheetRows(file: File): Promise<string[][]> {
+  const XLSX = await loadXlsx();
+  const wb = XLSX.read(await file.arrayBuffer(), { type: "array" });
+  const ws = wb.Sheets[wb.SheetNames[0]];
+  if (!ws) return [];
+  const aoa = XLSX.utils.sheet_to_json<unknown[]>(ws, { header: 1, blankrows: false, defval: "", raw: false });
+  return aoa.map((r) => r.map((c) => String(c ?? "").trim()));
+}
+
 /**
  * Build a single-sheet workbook from an array-of-arrays and hand it to the
  * browser as a download. The one place SheetJS is loaded from, so every export

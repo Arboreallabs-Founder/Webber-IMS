@@ -1,9 +1,11 @@
 import { Fragment } from "react";
 import Link from "next/link";
 import { notFound } from "next/navigation";
-import { ArrowLeft, ArrowRight } from "lucide-react";
+import { ArrowLeft, ArrowRight, Printer } from "lucide-react";
 import { createClient } from "@/lib/supabase/server";
-import { getProfile, canSeeFinancials } from "@/lib/auth";
+import { getProfile, canSeeFinancials, canDownloadReports } from "@/lib/auth";
+import { movementMpnLabels } from "@/lib/server/movement-mpns";
+import { DownloadExcelButton } from "@/components/download-excel-button";
 import { getCustomers } from "@/lib/masters-data";
 import { PageHeader } from "@/components/page-header";
 import { Card, CardContent } from "@/components/ui/card";
@@ -282,6 +284,9 @@ export default async function ComponentInventoryPage({ params }: { params: Promi
   // component with a very long ledger can't render an unbounded table.
   const allMovements = movements ?? [];
   const historyRows = allMovements.slice(0, 200);
+  // A3: which MPN(s) each consumption / reversal moved, for the list and its export.
+  const moveMpn = await movementMpnLabels(supabase, allMovements.map((m) => m.id));
+  const canExport = canDownloadReports(profile?.role);
 
   const performerIds = [...new Set((movements ?? []).map((m) => m.performed_by).filter(Boolean))];
   const { data: perfProfiles } = performerIds.length
@@ -622,10 +627,30 @@ export default async function ComponentInventoryPage({ params }: { params: Promi
           </span>
         }
       >
-        <p className="mb-3 text-xs text-muted-foreground">
-          Every issue and reversal, newest first
-          {historyRows.length < allMovements.length && ` — showing the latest ${historyRows.length}`}.
-        </p>
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <p className="text-xs text-muted-foreground">
+            Every issue and reversal, newest first
+            {historyRows.length < allMovements.length && ` — showing the latest ${historyRows.length}`}.
+          </p>
+          {canExport && allMovements.length > 0 && (
+            <DownloadExcelButton
+              label="Export ledger"
+              filename="part-ledger.xlsx"
+              sheetName="Part ledger"
+              headers={["Date", "Lot", "Qty", "MPN", "Project", "By", "Via"]}
+              rows={allMovements.map((m) => [
+                formatDate(m.performed_at),
+                m.lot_id ? lotCode.get(m.lot_id) ?? "" : "",
+                Number(m.qty),
+                moveMpn.get(m.id) ?? "",
+                m.project_id ? projNo.get(m.project_id) ?? "" : "",
+                m.performed_by ? perfName.get(m.performed_by) ?? "" : "",
+                m.movement_type === "return" ? "reversal" : m.reference_type ?? "",
+              ])}
+              colWidths={[14, 22, 10, 28, 18, 18, 14]}
+            />
+          )}
+        </div>
         {allMovements.length === 0 ? (
           <p className="py-6 text-center text-muted-foreground">No consumption recorded yet.</p>
         ) : (
@@ -637,9 +662,11 @@ export default async function ComponentInventoryPage({ params }: { params: Promi
                     <TableHead>Date</TableHead>
                     <TableHead>Lot</TableHead>
                     <TableHead>Qty</TableHead>
+                    <TableHead>MPN</TableHead>
                     <TableHead>Project</TableHead>
                     <TableHead>By</TableHead>
                     <TableHead>Via</TableHead>
+                    <TableHead className="w-10" />
                   </TableRow>
                 </TableHeader>
                 <TableBody>
@@ -658,6 +685,7 @@ export default async function ComponentInventoryPage({ params }: { params: Promi
                       <TableCell className={`font-semibold ${isReturn ? "text-green-700" : "text-red-600"}`}>
                         {isReturn ? "+" : "−"}{formatNumber(Math.abs(Number(m.qty)))}{unitSuffix}
                       </TableCell>
+                      <TableCell className="text-xs text-muted-foreground">{moveMpn.get(m.id) ?? "—"}</TableCell>
                       <TableCell className="text-muted-foreground">
                         {m.project_id ? projNo.get(m.project_id) ?? "—" : "—"}
                       </TableCell>
@@ -668,6 +696,12 @@ export default async function ComponentInventoryPage({ params }: { params: Promi
                         <Badge variant={isReturn ? "outline" : "secondary"}>
                           {isReturn ? "reversal" : m.reference_type ?? "—"}
                         </Badge>
+                      </TableCell>
+                      <TableCell>
+                        <Link href={`/inventory/stickers?movement=${m.id}`} aria-label="Print label for this transaction" title="Print label for this transaction"
+                          className={buttonVariants({ variant: "ghost", size: "icon" })}>
+                          <Printer className="size-4" />
+                        </Link>
                       </TableCell>
                     </TableRow>
                     );
@@ -692,8 +726,10 @@ export default async function ComponentInventoryPage({ params }: { params: Promi
                   badge={<Badge variant={isReturn ? "outline" : "secondary"}>{isReturn ? "reversal" : m.reference_type ?? "—"}</Badge>}
                   fields={[
                     { label: isReturn ? "Qty returned" : "Qty consumed", value: <span className={`font-semibold ${isReturn ? "text-green-700" : "text-red-600"}`}>{isReturn ? "+" : "−"}{formatNumber(Math.abs(Number(m.qty)))}{unitSuffix}</span> },
+                    ...(moveMpn.has(m.id) ? [{ label: "MPN", value: moveMpn.get(m.id)! }] : []),
                     { label: "Project", value: m.project_id ? projNo.get(m.project_id) ?? "—" : "—" },
                     { label: "By", value: m.performed_by ? (perfName.get(m.performed_by) ?? "—") : "—" },
+                    { label: "Label", value: <Link href={`/inventory/stickers?movement=${m.id}`} className="text-primary hover:underline">Print label</Link> },
                   ]}
                 />
                 );

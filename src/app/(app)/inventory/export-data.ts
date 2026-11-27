@@ -147,6 +147,72 @@ export async function getInventoryExportRows(): Promise<{ rows?: InventoryRow[];
   return { rows };
 }
 
+export type MpnExportRow = {
+  component_id: string;
+  component_no: string;
+  name: string;
+  uom: string | null;
+  mpn: string;
+  on_hand: number;
+  open: number;
+  reserved: number;
+  lots: number;
+};
+
+/**
+ * A4: one row per part code + MPN, from each lot's live MPN breakdown (0116).
+ * Stock in a lot not covered by an MPN (received without one, or a stock-take
+ * gain on a mixed box) is its own "MPN: unspecified" row, so a part's rows
+ * always add up to its on-hand total. Sits alongside the aggregated export.
+ */
+export async function getMpnWiseExportRows(): Promise<{ rows?: MpnExportRow[]; error?: string }> {
+  const profile = await getProfile();
+  if (!canDownloadReports(profile?.role)) return { error: "Not authorized to download the inventory export." };
+  const supabase = await createClient();
+  const [components, lots, lotMpns, mpns] = await Promise.all([
+    readAll((f, t) => supabase.from("components").select("id, component_no, name, uom").order("id").range(f, t)),
+    readAll((f, t) => supabase.from("inventory_lots").select("id, component_id, qty_on_hand, status, project_id").gt("qty_on_hand", 0).order("id").range(f, t)),
+    readAll((f, t) => supabase.from("inventory_lot_mpns").select("lot_id, mpn_id, qty").gt("qty", 0).order("id").range(f, t)),
+    readAll((f, t) => supabase.from("component_mpns").select("id, mpn").order("id").range(f, t)),
+  ]);
+  const compById = new Map(components.map((c) => [c.id, c]));
+  const mpnName = new Map(mpns.map((m) => [m.id, m.mpn]));
+  const mpnsByLot = new Map<string, { mpn_id: string; qty: number }[]>();
+  for (const m of lotMpns) (mpnsByLot.get(m.lot_id) ?? mpnsByLot.set(m.lot_id, []).get(m.lot_id)!).push({ mpn_id: m.mpn_id, qty: Number(m.qty) });
+
+  const UNSPEC = "MPN: unspecified";
+  const acc = new Map<string, MpnExportRow & { lotSet: Set<string> }>();
+  const add = (componentId: string, mpn: string, qty: number, isOpen: boolean, lotId: string) => {
+    if (qty <= 1e-9) return;
+    const c = compById.get(componentId);
+    if (!c) return;
+    const key = `${componentId}|${mpn}`;
+    const row = acc.get(key) ?? {
+      component_id: componentId, component_no: c.component_no, name: c.name, uom: c.uom ?? null,
+      mpn, on_hand: 0, open: 0, reserved: 0, lots: 0, lotSet: new Set<string>(),
+    };
+    row.on_hand += qty;
+    if (isOpen) row.open += qty; else row.reserved += qty;
+    row.lotSet.add(lotId);
+    acc.set(key, row);
+  };
+  for (const l of lots) {
+    const qty = Number(l.qty_on_hand ?? 0);
+    const isOpen = l.status === "open" && !l.project_id;
+    let covered = 0;
+    for (const m of mpnsByLot.get(l.id) ?? []) {
+      const take = Math.min(m.qty, qty - covered);
+      add(l.component_id, mpnName.get(m.mpn_id) ?? "—", take, isOpen, l.id);
+      covered += take;
+    }
+    add(l.component_id, UNSPEC, qty - covered, isOpen, l.id);
+  }
+  const rows = [...acc.values()]
+    .map(({ lotSet, ...r }) => ({ ...r, lots: lotSet.size }))
+    .sort((a, b) => a.component_no.localeCompare(b.component_no) || (a.mpn === UNSPEC ? 1 : b.mpn === UNSPEC ? -1 : a.mpn.localeCompare(b.mpn)));
+  return { rows };
+}
+
 function toComponents(data: Record<string, unknown>[] | null) {
   return (data ?? []).map((r) => ({
     component_id: String(r.component_id),

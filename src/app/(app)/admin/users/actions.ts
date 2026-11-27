@@ -52,6 +52,8 @@ export async function updateUser(fd: FormData): Promise<ActionResult> {
       full_name: String(fd.get("full_name") ?? "").trim() || null,
       ...profileRoleFields(String(fd.get("role") ?? "team_member")),
       is_active: fd.get("is_active") !== null,
+      // A6: may receive a GRN line with no MPN (fixed parts whose MPN varies).
+      can_inward_without_mpn: fd.get("can_inward_without_mpn") !== null,
     })
     .eq("id", id);
   if (error) return { error: error.message };

@@ -20,6 +20,8 @@ export type ResolvedLot = {
   open_qty: number;
   /** reserved_qty + open_qty — what can be consumed here for this project. */
   available_qty: number;
+  /** A2: of available_qty, how much is each MPN (a box can hold several). */
+  mpns: { id: string; mpn: string; available: number }[];
 };
 
 const OPERATE = ["admin", "team_lead", "team_member", "inventory_admin"]; // consume / stock-take
@@ -57,17 +59,30 @@ export async function resolveLot(lotCode: string, projectId: string | null = nul
 
   let reserved = 0;
   let open = 0;
+  const usable: { id: string; qty: number }[] = [];
   for (const l of family ?? []) {
     const qty = Number(l.qty_on_hand ?? 0);
     if (qty <= 0 || l.jw_stage === "raw") continue;
-    if (projectId && l.project_id === projectId && (l.status === "issued" || l.status === "open")) reserved += qty;
-    else if (!l.project_id && l.status === "open") open += qty;
+    if (projectId && l.project_id === projectId && (l.status === "issued" || l.status === "open")) { reserved += qty; usable.push({ id: l.id, qty }); }
+    else if (!l.project_id && l.status === "open") { open += qty; usable.push({ id: l.id, qty }); }
   }
 
-  const [{ data: comp }, { data: proj }] = await Promise.all([
+  const [{ data: comp }, { data: proj }, { data: mpnRows }] = await Promise.all([
     lot.component_id ? supabase.from("components").select("component_no, name").eq("id", lot.component_id).maybeSingle() : Promise.resolve({ data: null }),
     lot.project_id ? supabase.from("projects").select("project_no").eq("id", lot.project_id).maybeSingle() : Promise.resolve({ data: null }),
+    usable.length
+      ? supabase.from("inventory_lot_mpns").select("lot_id, mpn_id, qty, component_mpns(mpn)").in("lot_id", usable.map((u) => u.id)).gt("qty", 0)
+      : Promise.resolve({ data: [] }),
   ]);
+  // Same rule as consume_from_lot: a lot gives at most what it holds of an MPN.
+  const qtyOf = new Map(usable.map((u) => [u.id, u.qty]));
+  const byMpn = new Map<string, { id: string; mpn: string; available: number }>();
+  for (const r of mpnRows ?? []) {
+    const m = r.component_mpns as unknown as { mpn: string } | { mpn: string }[] | null;
+    const e = byMpn.get(r.mpn_id) ?? { id: r.mpn_id, mpn: (Array.isArray(m) ? m[0]?.mpn : m?.mpn) ?? "—", available: 0 };
+    e.available += Math.min(Number(r.qty ?? 0), qtyOf.get(r.lot_id) ?? 0);
+    byMpn.set(r.mpn_id, e);
+  }
 
   return {
     lot: {
@@ -82,6 +97,7 @@ export async function resolveLot(lotCode: string, projectId: string | null = nul
       reserved_qty: reserved,
       open_qty: open,
       available_qty: reserved + open,
+      mpns: [...byMpn.values()].filter((m) => m.available > 0).sort((a, b) => b.available - a.available),
     },
   };
 }
@@ -107,6 +123,8 @@ export async function consumeLot(fd: FormData): Promise<ActionResult> {
   const qty = Number(fd.get("qty") ?? 0) || 0;
   const project_id = String(fd.get("project_id") ?? "") || null;
   const note = String(fd.get("note") ?? "").trim() || null;
+  // A2: which MPN is being taken from a mixed box (blank = newest first, as before).
+  const mpn_id = String(fd.get("mpn_id") ?? "") || null;
   if (qty <= 0) return { error: "Enter a quantity to consume." };
 
   const supabase = await createClient();
@@ -117,6 +135,7 @@ export async function consumeLot(fd: FormData): Promise<ActionResult> {
     p_qty: qty,
     ...(requisition_id ? { p_requisition_id: requisition_id } : {}),
     ...(note ? { p_note: note } : {}),
+    ...(mpn_id ? { p_mpn_id: mpn_id } : {}),
   });
   if (error) return { error: error.message };
   const res = data as { ok?: boolean; error?: string; released?: number } | null;

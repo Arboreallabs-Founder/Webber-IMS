@@ -3,7 +3,7 @@
 import { revalidatePath } from "next/cache";
 import { createClient } from "@/lib/supabase/server";
 import { getProfile } from "@/lib/auth";
-import { canDeletePurchaseOrders, canApprovePoLine } from "@/lib/roles";
+import { canDeletePurchaseOrders, canApprovePoLine, canDecidePoDelete } from "@/lib/roles";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { normalizePoTerms } from "@/lib/po-terms";
 
@@ -161,29 +161,48 @@ export async function updatePO(fd: FormData): Promise<ActionResult> {
   return { ok: true };
 }
 
-export async function removePO(fd: FormData): Promise<ActionResult> {
+/**
+ * A8: delete a PO (with its whole revision chain) — soft, with a reason, via
+ * `delete_po` (0124). Admin / Founder delete at once; a Team Lead's delete
+ * becomes a request for an Admin / Founder to approve. Refused once any goods
+ * have been received against the PO.
+ */
+export async function removePO(fd: FormData): Promise<ActionResult & { requested?: boolean }> {
   const p = await getProfile();
   if (!p) return { error: "Not authorized." };
   const id = String(fd.get("id"));
+  const reason = String(fd.get("reason") ?? "").trim();
   const supabase = await createClient();
-  const { data: po } = await supabase.from("purchase_orders").select("status, revision_no, superseded_by, root_po_id").eq("id", id).single();
+  const { data: po } = await supabase.from("purchase_orders").select("status").eq("id", id).single();
   if (!po) return { error: "PO not found." };
-  if (!canDeletePurchaseOrders(p.role, po)) {
-    return { error: "Only Admin / Founder can delete this PO, or Admin / Team Lead for an unrevised draft." };
+  if (!canDeletePurchaseOrders(p.role, { ...po, revision_no: 0, superseded_by: null })) {
+    return { error: "Only Admin / Founder can delete a PO; a Team Lead can request it for a draft, unsigned or sent PO." };
   }
-
-  // Deleting any PO in a revision chain deletes the whole lineage together
-  // (the original + every R1/R2/... revision) — not just the one row you're
-  // looking at. RLS still checks each row individually, so a Team Lead's
-  // narrower rule (only a lone, never-revised draft) still applies: for
-  // them this lineage query only ever resolves to the single row anyway.
-  const rootId = po.root_po_id ?? id;
-  const { data: lineage } = await supabase.from("purchase_orders").select("id").or(`id.eq.${rootId},root_po_id.eq.${rootId}`);
-  const ids = (lineage ?? []).map((r) => r.id);
-
-  const { error } = await supabase.from("purchase_orders").delete().in("id", ids.length ? ids : [id]);
+  const { data, error } = await supabase.rpc("delete_po", { p_po_id: id, p_reason: reason });
   if (error) return { error: deleteError(error) };
+  const res = data as { ok?: boolean; error?: string; requested?: boolean } | null;
+  if (res?.error) return { error: res.error };
   revalidatePath("/purchase-orders");
+  revalidatePath(`/purchase-orders/${id}`);
+  return { ok: true, requested: !!res?.requested };
+}
+
+/** A8: Admin / Founder approve or reject a Team Lead's deletion request. */
+export async function decidePoDelete(fd: FormData): Promise<ActionResult> {
+  const p = await getProfile();
+  if (!p || !canDecidePoDelete(p.role)) return { error: "Only Admin / Founder can decide a PO deletion." };
+  const id = String(fd.get("id"));
+  const supabase = await createClient();
+  const { data, error } = await supabase.rpc("decide_po_delete", {
+    p_po_id: id,
+    p_approve: String(fd.get("decision")) === "approve",
+    p_reason: String(fd.get("reason") ?? "").trim(),
+  });
+  if (error) return { error: error.message };
+  const res = data as { ok?: boolean; error?: string } | null;
+  if (res?.error) return { error: res.error };
+  revalidatePath("/purchase-orders");
+  revalidatePath(`/purchase-orders/${id}`);
   return { ok: true };
 }
 

@@ -22,6 +22,8 @@ export type StockStatusRow = {
   status: "in_wip" | "blocked" | "available" | "issued_elsewhere" | "out_of_stock";
   /** Consumables are never blocked — consumed straight from stock. */
   consumable?: boolean;
+  /** A2: blocked-mine + available, split by MPN. */
+  mpns?: { mpn: string; qty: number }[];
 };
 
 const STATUS_META: Record<StockStatusRow["status"], { label: string; icon: React.ElementType; className: string }> = {
@@ -141,6 +143,13 @@ export function StockStatusPanel({
                   {r.component_label}
                   {r.consumable && (
                     <span className="block text-xs font-normal text-muted-foreground">Consumable — consumed directly, not blocked.</span>
+                  )}
+                  {r.mpns && r.mpns.length > 0 && (
+                    <span className="mt-1 flex flex-wrap gap-1">
+                      {r.mpns.map((m) => (
+                        <Badge key={m.mpn} variant="outline" className="font-normal">{m.mpn} · {formatNumber(m.qty)}</Badge>
+                      ))}
+                    </span>
                   )}
                 </TableCell>
                 <TableCell>{formatNumber(r.required)}</TableCell>
